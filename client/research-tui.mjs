@@ -10,9 +10,12 @@
  *   node client/research-tui.mjs --port 3080     port when self-starting
  *   node client/research-tui.mjs --workspace DIR workspace (default: cwd)
  *   node client/research-tui.mjs --preset NAME   agent preset (default: research)
+ *   node client/research-tui.mjs --plain         no colors / ASCII symbols
  *
  * In-chat commands: /new  /cancel  /help  /exit
  * Typing while the agent is running steers it (message lands mid-turn).
+ * Ctrl+C interrupts the current turn; NO_COLOR / non-TTY output degrades to
+ * plain text.
  *
  * Zero dependencies; Node >= 22; macOS / Linux / Windows (ANSI-capable
  * terminal — Windows Terminal or VS Code terminal work).
@@ -20,7 +23,13 @@
 
 import { createInterface, cursorTo, clearLine } from 'node:readline'
 import { resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { ensureServer, rpc, respond, openEvents, createResearchSession } from './lib/harness.mjs'
+import {
+  detectCaps, createStyles, pickSymbols,
+  createRenderState, registerOwnPrompt, reduceSessionEvent,
+  briefLine, previewLines, formatDuration, formatTokens,
+} from './lib/tui-render.mjs'
 
 // ── arguments ────────────────────────────────────────────────────────────────
 
@@ -35,24 +44,15 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 const WORKSPACE = resolve(flag('workspace') ?? process.cwd())
 const PRESET = flag('preset') ?? 'research'
+const PLAIN = args.includes('--plain')
 
-// ── tiny ANSI layer ──────────────────────────────────────────────────────────
+// ── presentation setup ───────────────────────────────────────────────────────
 
+const caps = detectCaps({ platform: process.platform, env: process.env, isTTY: process.stdout.isTTY === true })
+const style = createStyles(PLAIN ? false : caps.color)
+const sym = pickSymbols(PLAIN ? false : caps.utf8)
 const tty = process.stdout.isTTY === true
-const paint = (code) => (text) => (tty ? `\u001b[${code}m${text}\u001b[0m` : String(text))
-const dim = paint('2')
-const cyan = paint('36')
-const green = paint('32')
-const red = paint('31')
-const yellow = paint('33')
-const bold = paint('1')
-
-/** Truncate for single-line display. */
-const brief = (value, max = 110) => {
-  const text = typeof value === 'string' ? value : JSON.stringify(value)
-  const flat = text.replace(/\s+/g, ' ')
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
-}
+const columns = () => process.stdout.columns ?? 100
 
 // ── screen writer that cooperates with the readline prompt ──────────────────
 
@@ -74,7 +74,8 @@ function line(text = '') {
   }
   clearPromptLine()
   process.stdout.write(`${text}\n`)
-  if (rl !== null && !running && awaitingAnswer === null) rl.prompt(true)
+  // Piped output must stay free of prompt strings (CI / driver cleanliness).
+  if (rl !== null && tty && !running && awaitingAnswer === null) rl.prompt(true)
 }
 
 /** Append streamed text without a newline. */
@@ -88,41 +89,71 @@ function stream(text) {
 
 let sessionId = ''
 let running = false
+const render = createRenderState()
 
 async function ask(promptText) {
   return new Promise((resolveAnswer) => {
     awaitingAnswer = resolveAnswer
     clearPromptLine()
-    rl.setPrompt(promptText)
-    rl.prompt(true)
+    if (tty) {
+      rl.setPrompt(promptText)
+      rl.prompt(true)
+    } else {
+      process.stdout.write(`${promptText}\n`)
+    }
   })
 }
 
-// ── event handling ───────────────────────────────────────────────────────────
+// ── ops → terminal ───────────────────────────────────────────────────────────
 
-function onSessionEvent(event) {
-  switch (event.type) {
-    case 'turn/start':
-      running = true
+const TODO_MARKS = { pending: '·', in_progress: sym.spinner[0], completed: sym.ok }
+
+function applyOp(op) {
+  switch (op.kind) {
+    case 'text':
+      stream(op.text)
       break
-    case 'turn/end':
-      running = false
-      line(dim('─'.repeat(Math.min(60, process.stdout.columns ?? 60))))
+    case 'thinking':
+      line(style.dim(`${sym.think} 思考中…(已折叠)`))
       break
-    case 'assistant/chunk': {
-      const chunk = event.data?.chunk ?? {}
-      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') stream(chunk.text)
-      else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') stream(dim(chunk.text))
+    case 'tool-call':
+      line(style.cyan(`${sym.tool} ${op.name}`) + ' ' + style.dim(briefLine(op.args, Math.max(30, columns() - op.name.length - 6))))
+      break
+    case 'tool-result': {
+      const took = Number.isFinite(op.durationMs) ? style.dim(` (${formatDuration(op.durationMs)})`) : ''
+      line(op.ok ? style.green(sym.ok) + ` ${op.name}${took}` : style.red(`${sym.fail} ${op.name} 失败`) + took)
+      const { lines, hidden } = previewLines(op.text, { maxLines: op.ok ? 3 : 5, maxCols: columns() - 4, tail: !op.ok })
+      for (const preview of lines) line('  ' + (op.ok ? style.dim(preview) : style.red(preview)))
+      if (hidden > 0) line('  ' + style.dim(`${sym.more} 还有 ${hidden} 行`))
       break
     }
-    case 'tool/call':
-      line(cyan(`\u2699 ${event.data?.name ?? 'tool'} ${dim(brief(event.data?.arguments ?? {}))}`))
+    case 'user':
+      line(style.cyan(`${sym.user} `) + op.text)
       break
-    case 'tool/result': {
-      const isError = event.data?.isError === true
-      const content = Array.isArray(event.data?.content) ? event.data.content : []
-      const text = content.map(block => (block?.type === 'text' ? block.text : `[${block?.type}]`)).join(' ')
-      line(isError ? red(`\u2717 ${brief(text)}`) : green(`\u2713 ${dim(brief(text))}`))
+    case 'todos': {
+      const total = op.todos.length
+      const done = op.todos.filter(todo => todo.status === 'completed').length
+      line(style.dim(`待办 ${done}/${total}:` + op.todos.map(todo => ` ${TODO_MARKS[todo.status] ?? '·'} ${briefLine(todo.content, 40)}`).join(' ')))
+      break
+    }
+    case 'turn-start':
+      running = true
+      break
+    case 'message-end':
+      if (streaming) {
+        process.stdout.write('\n')
+        streaming = false
+      }
+      break
+    case 'turn-end': {
+      running = false
+      if (op.detail !== null) {
+        line(op.reason === 'error' ? style.red(`${sym.stop} ${op.detail}`) : style.yellow(`${sym.stop} ${op.detail}`))
+      }
+      const stats = []
+      if (Number.isFinite(op.durationMs)) stats.push(formatDuration(op.durationMs))
+      if (op.usage.input > 0 || op.usage.output > 0) stats.push(`↑${formatTokens(op.usage.input)} ↓${formatTokens(op.usage.output)} tok`)
+      line(style.dim(`${sym.rule.repeat(3)} ${stats.join(' · ')} ${sym.rule.repeat(3)}`))
       break
     }
     default:
@@ -130,26 +161,42 @@ function onSessionEvent(event) {
   }
 }
 
+function onSessionEvent(event) {
+  for (const op of reduceSessionEvent(render, event)) applyOp(op)
+}
+
+/** Refetch history after a reconnect; the seq cursor drops replayed events. */
+async function backfill() {
+  try {
+    const value = await rpc(baseUrl, 'session.history', { sessionId })
+    for (const entry of value.events ?? []) onSessionEvent(entry.event)
+  } catch {
+    // The next live event or backfill attempt will catch us up.
+  }
+}
+
+// ── approvals & questions ────────────────────────────────────────────────────
+
 async function onApprovalRequested(payload, rpcId) {
   const reason = payload.reason === undefined ? '' : ` — ${payload.reason}`
-  const answer = await ask(yellow(`[\u5ba1\u6279] \u5141\u8bb8\u5de5\u5177 ${bold(payload.toolName)}?${reason} (y/N) \u276f `))
+  const answer = await ask(style.yellow(`[审批] 允许工具 ${style.bold(payload.toolName)}?${reason} (y/N) ${sym.user} `))
   const outcome = /^y(es)?$/i.test(answer.trim()) ? 'allowed-once' : 'rejected'
   await respond(baseUrl, rpcId, { sessionId: payload.sessionId, approvalId: payload.approvalId, outcome })
-  line(dim(`\u2192 ${outcome === 'allowed-once' ? '\u5df2\u5141\u8bb8' : '\u5df2\u62d2\u7edd'}`))
+  line(style.dim(`→ ${outcome === 'allowed-once' ? '已允许' : '已拒绝'}`))
 }
 
 async function onQuestionRequested(payload, rpcId) {
   const answers = []
   for (const question of payload.questions ?? []) {
-    line(yellow(`[\u63d0\u95ee] ${question.header === undefined ? '' : `${bold(question.header)}: `}${question.question}`))
+    line(style.yellow(`[提问] ${question.header === undefined ? '' : `${style.bold(question.header)}: `}${question.question}`))
     const options = Array.isArray(question.options) ? question.options : []
     options.forEach((option, index) => {
-      line(`  ${index + 1}. ${option.label}${option.description === undefined ? '' : dim(` — ${option.description}`)}`)
+      line(`  ${index + 1}. ${option.label}${option.description === undefined ? '' : style.dim(` — ${option.description}`)}`)
     })
     const hint = options.length > 0
-      ? (question.multi_select === true ? '\u9009\u9879\u53f7(\u9017\u53f7\u5206\u9694)\u6216\u76f4\u63a5\u56de\u7b54' : '\u9009\u9879\u53f7\u6216\u76f4\u63a5\u56de\u7b54')
-      : '\u76f4\u63a5\u56de\u7b54'
-    const raw = (await ask(yellow(`  (${hint}) \u276f `))).trim()
+      ? (question.multi_select === true ? '选项号(逗号分隔)或直接回答' : '选项号或直接回答')
+      : '直接回答'
+    const raw = (await ask(style.yellow(`  (${hint}) ${sym.user} `))).trim()
     const picks = raw.split(',').map(part => Number.parseInt(part.trim(), 10))
       .filter(number => Number.isInteger(number) && number >= 1 && number <= options.length)
     if (options.length > 0 && picks.length > 0) {
@@ -159,7 +206,7 @@ async function onQuestionRequested(payload, rpcId) {
     }
   }
   await respond(baseUrl, rpcId, { sessionId: payload.sessionId, answer: { answers } })
-  line(dim('\u2192 \u5df2\u56de\u7b54'))
+  line(style.dim('→ 已回答'))
 }
 
 // ── boot ─────────────────────────────────────────────────────────────────────
@@ -176,13 +223,16 @@ async function newSession() {
     : { ...await rpc(baseUrl, 'session.create', { cwd: WORKSPACE, agentPreset: PRESET }), fallback: false }
   sessionId = created.sessionId
   running = false
+  render.cursor = -1
+  render.toolCalls.clear()
   if (created.fallback) {
-    line(yellow(`\u9884\u8bbe "${PRESET}" \u4e0d\u53ef\u7528\uff0c\u5df2\u56de\u9000\u5230\u9ed8\u8ba4\u9884\u8bbe\uff08\u8fd0\u884c install.mjs \u53ef\u5b89\u88c5\u79d1\u7814\u6a21\u5f0f\uff09`))
+    line(style.yellow(`预设 "${PRESET}" 不可用,已回退到默认预设(运行 install.mjs 可安装科研模式)`))
   }
-  line(dim(`session ${sessionId.slice(0, 20)}\u2026 · preset ${created.agentPreset ?? 'default'} · ${WORKSPACE}`))
+  line(style.dim(`session ${sessionId.slice(0, 20)}${sym.more} · preset ${created.agentPreset ?? 'default'} · ${WORKSPACE}`))
 }
 
 const disposers = []
+let muxWasOpen = false
 disposers.push(openEvents(baseUrl, 'mux', (payload, rpcId) => {
   if (payload.sessionId !== undefined && payload.sessionId !== sessionId) return
   switch (payload.type) {
@@ -190,38 +240,44 @@ disposers.push(openEvents(baseUrl, 'mux', (payload, rpcId) => {
       onSessionEvent(payload.event)
       break
     case 'approval/requested':
-      void onApprovalRequested(payload, rpcId).catch(error => line(red(`approval failed: ${error.message}`)))
+      void onApprovalRequested(payload, rpcId).catch(error => line(style.red(`approval failed: ${error.message}`)))
       break
     case 'question/requested':
-      void onQuestionRequested(payload, rpcId).catch(error => line(red(`answer failed: ${error.message}`)))
+      void onQuestionRequested(payload, rpcId).catch(error => line(style.red(`answer failed: ${error.message}`)))
       break
     case 'stream/error':
-      line(yellow(`stream error: ${brief(payload.error?.message ?? '')}`))
+      line(style.yellow(`stream error: ${briefLine(payload.error?.message ?? '', 120)}`))
       break
     default:
       break
   }
+}, {
+  onStatus: (status) => {
+    if (status !== 'open') return
+    if (muxWasOpen && sessionId !== '') void backfill()
+    muxWasOpen = true
+  },
 }))
 disposers.push(openEvents(baseUrl, 'host', (payload) => {
   if (payload.type === 'host/agent-error' && payload.sessionId === sessionId) {
-    line(red(`agent error: ${payload.message}`))
+    line(style.red(`agent error: ${payload.message}`))
     running = false
   }
 }))
 
-line(bold('dsh-research TUI') + dim(` · ${baseUrl}${child === null ? ' (attached)' : ' (started by tui)'}`))
-line(dim('/help \u67e5\u770b\u547d\u4ee4\uff1bCtrl+C \u4e2d\u65ad\u5f53\u524d\u56de\u5408\uff1b\u8fd0\u884c\u4e2d\u8f93\u5165\u5373 steer'))
+line(style.bold('dsh-research TUI') + style.dim(` · ${baseUrl}${child === null ? ' (attached)' : ' (started by tui)'}`))
+line(style.dim('/help 查看命令;Ctrl+C 中断当前回合;运行中输入即 steer'))
 await newSession()
 
-rl = createInterface({ input: process.stdin, output: process.stdout, prompt: cyan('\u276f ') })
-rl.prompt()
+rl = createInterface({ input: process.stdin, output: process.stdout, prompt: style.cyan(`${sym.user} `) })
+if (tty) rl.prompt()
 
 rl.on('line', (input) => {
   const text = input.trim()
   if (awaitingAnswer !== null) {
     const resolveAnswer = awaitingAnswer
     awaitingAnswer = null
-    rl.setPrompt(cyan('\u276f '))
+    rl.setPrompt(style.cyan(`${sym.user} `))
     resolveAnswer(text)
     return
   }
@@ -232,27 +288,29 @@ rl.on('line', (input) => {
       } else if (text === '/exit' || text === '/quit') {
         await shutdown(0)
       } else if (text === '/help') {
-        line(dim('/new \u65b0\u4f1a\u8bdd · /cancel \u4e2d\u65ad\u56de\u5408 · /exit \u9000\u51fa\uff1b\u8fd0\u884c\u4e2d\u76f4\u63a5\u8f93\u5165 = steer'))
+        line(style.dim('/new 新会话 · /cancel 中断回合 · /exit 退出;运行中直接输入 = steer'))
       } else if (text === '/new') {
         await newSession()
       } else if (text === '/cancel') {
         await rpc(baseUrl, 'session.cancel', { sessionId })
-        line(dim('\u2192 \u5df2\u8bf7\u6c42\u4e2d\u65ad'))
+        line(style.dim('→ 已请求中断'))
       } else {
         const mode = running ? 'steer' : 'queue'
+        const promptRpcId = randomUUID()
+        registerOwnPrompt(render, promptRpcId)
         await rpc(baseUrl, 'session.prompt', {
           sessionId,
           mode,
           content: [{ type: 'text', text }],
           clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        })
-        if (mode === 'steer') line(dim('\u2192 steering'))
+        }, { rpcId: promptRpcId })
+        if (mode === 'steer') line(style.dim('→ steering'))
         running = true
       }
     } catch (error) {
-      line(red(error instanceof Error ? error.message : String(error)))
+      line(style.red(error instanceof Error ? error.message : String(error)))
     }
-    if (!running && awaitingAnswer === null) rl.prompt(true)
+    if (tty && !running && awaitingAnswer === null) rl.prompt(true)
   })()
 })
 
@@ -263,9 +321,9 @@ rl.on('SIGINT', () => {
     if (running && interrupts === 1) {
       try {
         await rpc(baseUrl, 'session.cancel', { sessionId })
-        line(dim('\u2192 \u5df2\u8bf7\u6c42\u4e2d\u65ad\uff08\u518d\u6309\u4e00\u6b21 Ctrl+C \u9000\u51fa\uff09'))
+        line(style.dim('→ 已请求中断(再按一次 Ctrl+C 退出)'))
       } catch {
-        line(dim('\u2192 \u4e2d\u65ad\u8bf7\u6c42\u5931\u8d25'))
+        line(style.dim('→ 中断请求失败'))
       }
       setTimeout(() => { interrupts = 0 }, 3_000)
       return
@@ -278,7 +336,7 @@ rl.on('close', () => { void shutdown(0) })
 async function shutdown(code) {
   for (const dispose of disposers) dispose()
   if (child !== null) {
-    line(dim('stopping the dsh web server this TUI started \u2026'))
+    line(style.dim('stopping the dsh web server this TUI started …'))
     await stop()
   }
   process.exit(code)

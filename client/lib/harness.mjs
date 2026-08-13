@@ -11,12 +11,16 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const IS_WINDOWS = process.platform === 'win32'
 
-/** POST one client-request and return the unwrapped result value (throws on business error). */
-export async function rpc(baseUrl, method, payload, { signal } = {}) {
+/**
+ * POST one client-request and return the unwrapped result value (throws on
+ * business error). `rpcId` may be supplied by the caller — a prompt's rpcId
+ * comes back on its user/message event, letting the TUI skip its own echo.
+ */
+export async function rpc(baseUrl, method, payload, { signal, rpcId = randomUUID() } = {}) {
   const response = await fetch(`${baseUrl}/api/${method}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method, payload }),
+    body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
     signal,
   })
   if (!response.ok) throw new Error(`${method}: HTTP ${response.status}`)
