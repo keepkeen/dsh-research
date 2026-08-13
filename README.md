@@ -61,7 +61,7 @@ git clone https://github.com/keepkeen/dsh-research.git && cd dsh-research && nod
 | 🖥️ 桌面窗口 | `node client/research-app.mjs` | 想要"客户端"的感觉:独立 app 窗口(借用你已装的 Chrome/Edge),关窗自动收拾 |
 | ⚡ 一次性任务 | `dsh --profile research "帮我查XX论文"` | 脚本/管道里跑单个任务,跑完即走 |
 
-TUI 里:运行中直接输入 = 实时改指令(steer),`Ctrl+C` 中断当前回合,`/new` 新会话,`/exit` 退出;工具审批(y/N)和模型提问都在终端里直接回答。TUI 和桌面窗口会自动找正在运行的服务器,没有就自己拉一个、退出时自己关掉。
+TUI 里:回复按 markdown 流式渲染(标题/加粗/行内代码/列表着色,代码块原样保留、可干净复制,`diff` 块按行着色);等待时有 spinner + 耗时 + 中断提示;工具行带参数摘要、耗时和成败图标,长输出自动截断(失败看尾部),`/last` 查看最近一次工具完整输出。运行中直接输入 = 实时改指令(steer);`Esc` 中断当前回合(保留已生成内容),`Ctrl+C` 运行中=中断、有草稿=清空、空闲连按两次=退出;`/new` 新会话,`/exit` 退出;工具审批(y/N)和模型提问都在终端里直接回答。TUI 和桌面窗口会自动找正在运行的服务器,没有就自己拉一个、退出时自己关掉。
 
 <details>
 <summary>安装器都干了什么?(点开看)</summary>

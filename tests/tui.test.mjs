@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   detectCaps, createStyles, pickSymbols,
   createRenderState, registerOwnPrompt, reduceSessionEvent, turnEndDetail,
+  createMdState, renderMdLine, createMarkdownStream,
   briefLine, previewLines, truncateDisplay, displayWidth, formatDuration, formatTokens,
 } from '../client/lib/tui-render.mjs'
 
@@ -191,6 +192,74 @@ test('detectCaps honours NO_COLOR, TERM=dumb, FORCE_COLOR, and Windows consoles'
   assert.equal(detectCaps({ platform: 'win32', env: {}, isTTY: true }).utf8, false)
   assert.equal(detectCaps({ platform: 'win32', env: { WT_SESSION: 'x' }, isTTY: true }).utf8, true)
   assert.equal(detectCaps({ platform: 'win32', env: { TERM_PROGRAM: 'vscode' }, isTTY: true }).utf8, true)
+})
+
+test('renderMdLine styles headings, quotes, inline marks, and list markers', () => {
+  const on = createStyles(true)
+  const state = createMdState()
+  assert.equal(renderMdLine('# 标题', state, on), '\u001b[1m# 标题\u001b[0m')
+  assert.equal(renderMdLine('> 引用', state, on), '\u001b[90m> 引用\u001b[0m')
+  assert.equal(renderMdLine('有 **重点** 和 `code`', state, on), '有 \u001b[1m重点\u001b[0m 和 \u001b[33mcode\u001b[0m')
+  assert.equal(renderMdLine('- 项目', state, on), '\u001b[36m- \u001b[0m项目')
+  assert.equal(state.inFence, false)
+})
+
+test('renderMdLine keeps fenced code verbatim and colors diff fences by line', () => {
+  const off = createStyles(false)
+  const state = createMdState()
+  renderMdLine('```js', state, off)
+  assert.equal(state.inFence, true)
+  assert.equal(state.fenceLang, 'js')
+  // Verbatim: no indent, no inline markdown inside a fence (copy stays clean).
+  assert.equal(renderMdLine('const x = `a**b**`', state, off), 'const x = `a**b**`')
+  renderMdLine('```', state, off)
+  assert.equal(state.inFence, false)
+
+  const on = createStyles(true)
+  const diffState = createMdState()
+  renderMdLine('```diff', diffState, on)
+  assert.equal(renderMdLine('+added', diffState, on), '\u001b[32m+added\u001b[0m')
+  assert.equal(renderMdLine('-removed', diffState, on), '\u001b[31m-removed\u001b[0m')
+  assert.equal(renderMdLine('@@ -1 +1 @@', diffState, on), '\u001b[36m@@ -1 +1 @@\u001b[0m')
+})
+
+test('markdown stream solidifies completed lines and re-renders only the tail', () => {
+  const md = createMarkdownStream(createStyles(false))
+  assert.deepEqual(md.push('第一行\n第二').completed, ['第一行'])
+  assert.equal(md.pending, true)
+  assert.equal(md.renderTail(), '第二')
+  assert.deepEqual(md.push('行\n').completed, ['第二行'])
+  assert.equal(md.pending, false)
+  assert.deepEqual(md.flush(), [])
+})
+
+test('markdown stream fence state survives line splits but a partial fence does not toggle it', () => {
+  const md = createMarkdownStream(createStyles(false))
+  md.push('```\ncode line\n')
+  // A tail that merely starts with backticks must not flip the fence state
+  // until the line completes (renderTail works on a cloned state).
+  md.push('``')
+  assert.equal(md.renderTail(), '``')
+  md.push('`\n')
+  const after = md.push('普通 **文本**\n').completed
+  assert.deepEqual(after, ['普通 文本']) // inline markdown active again → fence closed
+})
+
+test('markdown stream flush renders the tail and resets fence state across messages', () => {
+  const md = createMarkdownStream(createStyles(true))
+  md.push('```\n未闭合')
+  assert.deepEqual(md.flush(), ['\u001b[36m未闭合\u001b[0m'])
+  // Next message starts outside any fence.
+  assert.deepEqual(md.push('# 新标题\n').completed, ['\u001b[1m# 新标题\u001b[0m'])
+})
+
+test('markdown stream commitTail drops the buffer but keeps fence state (resize path)', () => {
+  const md = createMarkdownStream(createStyles(false))
+  md.push('```\npartial code')
+  md.commitTail()
+  assert.equal(md.pending, false)
+  assert.deepEqual(md.push(' still code\n').completed, [' still code'])
+  assert.deepEqual(md.push('```\n**b**\n').completed, ['```', 'b'])
 })
 
 test('createStyles is a pass-through without color and paints with 16-color SGR', () => {

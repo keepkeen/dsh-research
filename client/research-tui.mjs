@@ -12,7 +12,7 @@
  *   node client/research-tui.mjs --preset NAME   agent preset (default: research)
  *   node client/research-tui.mjs --plain         no colors / ASCII symbols
  *
- * In-chat commands: /new  /cancel  /help  /exit
+ * In-chat commands: /new  /cancel  /last  /help  /exit
  * Keys: Esc interrupts the current turn (work done so far is kept);
  * Ctrl+C interrupts when running, clears the draft when typing, and exits
  * on a second press when idle — it never quits in one keystroke.
@@ -31,6 +31,7 @@ import { ensureServer, rpc, respond, openEvents, createResearchSession } from '.
 import {
   detectCaps, createStyles, pickSymbols,
   createRenderState, registerOwnPrompt, reduceSessionEvent,
+  createMarkdownStream, displayWidth,
   briefLine, previewLines, formatDuration, formatTokens,
 } from './lib/tui-render.mjs'
 
@@ -77,9 +78,15 @@ process.on('exit', () => {
 // ── screen writer that cooperates with the readline prompt ──────────────────
 
 let rl = null
-let streaming = false // an assistant text stream is mid-line
+let streaming = false // non-TTY only: raw assistant text is mid-line
 let awaitingAnswer = null // resolver capturing the next input line (approvals/questions)
 let statusShown = false // the transient spinner/status line occupies the current row
+
+// Streaming markdown (TTY only): completed source lines solidify into the
+// scrollback; the unfinished tail lives in the dynamic bottom area and is
+// re-rendered from source on every delta (benchmark P0-5).
+const md = createMarkdownStream(style)
+let tailRows = 0 // visual rows the rendered tail currently occupies
 
 function clearPromptLine() {
   if (!tty) return
@@ -88,24 +95,62 @@ function clearPromptLine() {
   statusShown = false
 }
 
-/** Print one full line, keeping the prompt intact when idle. */
+/** Remove the rendered tail from the screen (cursor ends at column 0). */
+function clearTailArea() {
+  if (!tty || tailRows === 0) return
+  if (tailRows > 1) process.stdout.write(`\u001b[${tailRows - 1}A`)
+  process.stdout.write('\r\u001b[J')
+  tailRows = 0
+}
+
+/** Paint the unfinished markdown tail at the bottom of the scrollback. */
+function redrawTail() {
+  if (!tty) return
+  const rendered = md.renderTail()
+  if (rendered === '') return
+  process.stdout.write(rendered)
+  tailRows = Math.max(1, Math.ceil(displayWidth(rendered) / Math.max(20, columns())))
+}
+
+/** Solidify already-rendered lines beneath everything transient. */
+function commitLines(renderedLines) {
+  clearTailArea()
+  clearPromptLine()
+  for (const rendered of renderedLines) process.stdout.write(`${rendered}\n`)
+}
+
+/** Re-echo a steer draft that a fixed-line print just wiped off the row. */
+function repaintDraft() {
+  if (rl !== null && tty && running && typingDuringRun) rl.prompt(true)
+}
+
+/** Print one full line, keeping the prompt and the streaming tail intact. */
 function line(text = '') {
-  if (streaming) {
+  if (!tty && streaming) {
     process.stdout.write('\n')
     streaming = false
   }
+  clearTailArea()
   clearPromptLine()
   process.stdout.write(`${text}\n`)
+  if (typingDuringRun) {
+    repaintDraft() // the tail stays withheld while a steer draft is on the row
+  } else {
+    redrawTail()
+  }
   // Piped output must stay free of prompt strings (CI / driver cleanliness).
-  if (rl !== null && tty && !running && awaitingAnswer === null) rl.prompt(true)
+  if (rl !== null && tty && !running && awaitingAnswer === null && !md.pending) rl.prompt(true)
 }
 
-/** Append streamed text without a newline. */
-function stream(text) {
-  if (!streaming) clearPromptLine()
-  streaming = true
-  process.stdout.write(text)
-}
+// A resize invalidates the tail's wrap math: commit what is on screen as-is
+// and let the rest of the source line start a fresh tail (never re-wrap
+// history — benchmark P0-5).
+process.stdout.on('resize', () => {
+  if (!tty || tailRows === 0) return
+  process.stdout.write('\n')
+  tailRows = 0
+  md.commitTail()
+})
 
 // ── session state ────────────────────────────────────────────────────────────
 
@@ -114,6 +159,7 @@ let running = false
 let turnClockStart = 0
 let sawOutputThisTurn = false
 let typingDuringRun = false
+let lastToolOutput = null // { name, ok, text } — served by /last (benchmark P0-4)
 const pendingTools = new Map() // callId → name (calls whose result has not arrived)
 const render = createRenderState()
 
@@ -131,9 +177,12 @@ function setRunning(value) {
   }
 }
 
+let cardShownAt = 0 // debounce: keystrokes in flight must not answer a card
+
 async function ask(promptText) {
   return new Promise((resolveAnswer) => {
     awaitingAnswer = resolveAnswer
+    cardShownAt = Date.now()
     clearPromptLine()
     if (tty) {
       rl.setPrompt(promptText)
@@ -146,6 +195,8 @@ async function ask(promptText) {
 
 /** Resolve a pending approval/question prompt (from Enter or from Esc). */
 function answerPending(text) {
+  // ~200ms guard after the card renders (typing residue must not confirm).
+  if (tty && Date.now() - cardShownAt < 200) return
   const resolveAnswer = awaitingAnswer
   awaitingAnswer = null
   rl.setPrompt(PROMPT)
@@ -156,7 +207,7 @@ function answerPending(text) {
 
 let spinnerIndex = 0
 function drawStatus() {
-  if (!tty || !running || streaming || awaitingAnswer !== null || typingDuringRun) return
+  if (!tty || !running || md.pending || awaitingAnswer !== null || typingDuringRun) return
   const label = pendingTools.size > 0
     ? `${[...pendingTools.values()].at(-1)} 运行中`
     : (sawOutputThisTurn ? '生成中' : '思考中')
@@ -176,10 +227,25 @@ const TODO_MARKS = { pending: '·', in_progress: sym.spinner[0], completed: sym.
 
 function applyOp(op) {
   switch (op.kind) {
-    case 'text':
+    case 'text': {
       sawOutputThisTurn = true
-      stream(op.text)
+      if (!tty) {
+        // Piped output: raw passthrough, no markdown, no redraw sequences.
+        streaming = true
+        process.stdout.write(op.text)
+        break
+      }
+      const { completed } = md.push(op.text)
+      clearTailArea()
+      if (completed.length > 0) commitLines(completed)
+      else if (statusShown) clearPromptLine()
+      if (typingDuringRun) {
+        repaintDraft() // keep the steer draft visible; the tail waits its turn
+      } else {
+        redrawTail()
+      }
       break
+    }
     case 'thinking':
       line(style.dim(`${sym.think} 思考中…(已折叠)`))
       break
@@ -189,11 +255,12 @@ function applyOp(op) {
       break
     case 'tool-result': {
       pendingTools.delete(op.callId)
+      lastToolOutput = { name: op.name, ok: op.ok, text: op.text }
       const took = Number.isFinite(op.durationMs) ? style.dim(` (${formatDuration(op.durationMs)})`) : ''
       line(op.ok ? style.green(sym.ok) + ` ${op.name}${took}` : style.red(`${sym.fail} ${op.name} 失败`) + took)
       const { lines, hidden } = previewLines(op.text, { maxLines: op.ok ? 3 : 5, maxCols: columns() - 4, tail: !op.ok })
       for (const preview of lines) line('  ' + (op.ok ? style.dim(preview) : style.red(preview)))
-      if (hidden > 0) line('  ' + style.dim(`${sym.more} 还有 ${hidden} 行`))
+      if (hidden > 0) line('  ' + style.dim(`${sym.more} 还有 ${hidden} 行(/last 查看全量)`))
       break
     }
     case 'user':
@@ -209,7 +276,12 @@ function applyOp(op) {
       setRunning(true)
       break
     case 'message-end':
-      if (streaming) {
+      if (tty) {
+        const rest = md.flush()
+        if (rest.length > 0) commitLines(rest)
+        else clearTailArea()
+        repaintDraft()
+      } else if (streaming) {
         process.stdout.write('\n')
         streaming = false
       }
@@ -381,8 +453,16 @@ rl.on('line', (input) => {
       } else if (text === '/exit' || text === '/quit') {
         await shutdown(0)
       } else if (text === '/help') {
-        line(style.dim('/new 新会话 · /cancel 中断回合 · /exit 退出'))
+        line(style.dim('/new 新会话 · /cancel 中断回合 · /last 最近一次工具完整输出 · /exit 退出'))
         line(style.dim('Esc 中断当前回合;Ctrl+C 运行中=中断、空闲两次=退出;运行中直接输入 = steer'))
+      } else if (text === '/last') {
+        if (lastToolOutput === null) {
+          line(style.dim('还没有工具输出'))
+        } else {
+          line(style.dim(`${sym.rule.repeat(3)} ${lastToolOutput.name} 完整输出(${lastToolOutput.ok ? '成功' : '失败'}) ${sym.rule.repeat(3)}`))
+          for (const outputLine of String(lastToolOutput.text).split('\n')) line(outputLine)
+          line(style.dim(`${sym.rule.repeat(3)} 输出结束 ${sym.rule.repeat(3)}`))
+        }
       } else if (text === '/new') {
         await newSession()
       } else if (text === '/cancel') {

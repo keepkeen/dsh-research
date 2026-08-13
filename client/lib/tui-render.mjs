@@ -141,6 +141,97 @@ export function formatTokens(count) {
   return count >= 1000 ? `${(count / 1000).toFixed(1)}k` : String(count)
 }
 
+// ── streaming markdown (stable prefix solidifies, only the tail redraws) ────
+
+/** Fence-tracking state shared by consecutive lines of one message. */
+export function createMdState() {
+  return { inFence: false, fenceLang: '' }
+}
+
+/**
+ * Render one complete markdown source line for the terminal. Deliberately
+ * modest (benchmark P0-5): headings/quotes/fences get line styles, `**bold**`
+ * and `` `code` `` get inline styles, list markers get an accent, fenced code
+ * is kept VERBATIM (no indent, no hard wrap — copy stays clean) in a body
+ * color, and ```diff fences color +/-/@@ lines. Mutates `state` on fence
+ * boundaries.
+ */
+export function renderMdLine(line, state, style) {
+  const fence = /^\s*(?:```|~~~)/.test(line)
+  if (fence) {
+    if (state.inFence) {
+      state.inFence = false
+      state.fenceLang = ''
+    } else {
+      state.inFence = true
+      state.fenceLang = line.replace(/^\s*(?:```|~~~)/, '').trim().toLowerCase()
+    }
+    return style.dim(line)
+  }
+  if (state.inFence) {
+    if (state.fenceLang.startsWith('diff')) {
+      if (line.startsWith('+')) return style.green(line)
+      if (line.startsWith('-')) return style.red(line)
+      if (line.startsWith('@@')) return style.cyan(line)
+    }
+    return style.cyan(line)
+  }
+  if (/^#{1,6}\s/.test(line)) return style.bold(line)
+  if (/^\s*>/.test(line)) return style.dim(line)
+  const inline = line
+    .replace(/\*\*([^*]+)\*\*/g, (_, text) => style.bold(text))
+    .replace(/`([^`\n]+)`/g, (_, text) => style.yellow(text))
+  return inline.replace(/^(\s*)([-*+] |\d+\. )/, (_, indent, marker) => indent + style.cyan(marker))
+}
+
+/**
+ * Incremental markdown renderer for one assistant message. Completed source
+ * lines are returned rendered (they solidify into the scrollback and are
+ * never touched again); the unfinished tail is re-rendered on demand with a
+ * cloned fence state so a partial ``` cannot corrupt the stream.
+ */
+export function createMarkdownStream(style) {
+  const state = createMdState()
+  let buffer = ''
+  return {
+    /** @returns {{ completed: string[] }} newly finished rendered lines */
+    push(delta) {
+      buffer += String(delta)
+      const completed = []
+      let index
+      while ((index = buffer.indexOf('\n')) !== -1) {
+        completed.push(renderMdLine(buffer.slice(0, index), state, style))
+        buffer = buffer.slice(index + 1)
+      }
+      return { completed }
+    },
+    /** Rendered view of the unfinished tail ('' when none). */
+    renderTail() {
+      return buffer === '' ? '' : renderMdLine(buffer, { ...state }, style)
+    },
+    /** Whether an unfinished tail is pending. */
+    get pending() {
+      return buffer !== ''
+    },
+    /**
+     * Commit the current tail as-is (terminal resize path): the caller has
+     * already printed it; later deltas start a fresh tail. Fence state is
+     * kept — the source line was merely split visually.
+     */
+    commitTail() {
+      buffer = ''
+    },
+    /** Finish the message: render any tail and reset fence state. */
+    flush() {
+      const rest = buffer === '' ? [] : [renderMdLine(buffer, state, style)]
+      buffer = ''
+      state.inFence = false
+      state.fenceLang = ''
+      return rest
+    },
+  }
+}
+
 // ── event → ops reducer ──────────────────────────────────────────────────────
 
 /**
