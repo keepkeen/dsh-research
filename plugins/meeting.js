@@ -141,12 +141,19 @@ export function apply(ctx, config = {}) {
           papers_read: { type: 'array', items: { type: 'string' }, description: 'Extraction files touched in the window.' },
           previous_reports: { type: 'array', items: { type: 'string' }, description: 'Existing report.md paths, newest first.' },
           last_plan: { type: 'string', description: 'Plan section of the newest previous report — the follow-up list.' },
+          cold_start: { type: 'boolean', description: 'True when every source is empty: no ledger entries, notes, extractions, or prior reports in this workspace.' },
           counts: { type: 'object' },
         },
-        required: ['workspace', 'since', 'until', 'experiments', 'notes', 'papers_read', 'previous_reports', 'counts'],
+        required: ['workspace', 'since', 'until', 'experiments', 'notes', 'papers_read', 'previous_reports', 'cold_start', 'counts'],
       },
       render: (_args, value) => {
         const lines = [`Meeting material for ${value.since.slice(0, 10)} → ${value.until.slice(0, 10)} (${value.workspace})`]
+        if (value.cold_start) {
+          lines.push('', 'COLD START: this workspace has no ledger, notes, extractions, or prior reports.',
+            'Build the report from primary sources instead: scan recent run/output directories and decision',
+            'documents (glob by mtime), read the newest handoff/AGENTS notes, confirm a baseline with the user,',
+            'and backfill key runs into the ledger with exp_record so next week aggregates automatically.')
+        }
         if (value.last_plan !== undefined) {
           lines.push('', 'Follow-ups from the previous report:', value.last_plan)
         }
@@ -222,6 +229,8 @@ export function apply(ctx, config = {}) {
         if (plan !== null) lastPlan = plan
       }
 
+      const coldStart = experiments.length === 0 && notes.length === 0
+        && papersRead.length === 0 && previousReports.length === 0
       return {
         workspace,
         since: sinceIso,
@@ -232,6 +241,7 @@ export function apply(ctx, config = {}) {
         papers_read: papersRead,
         previous_reports: previousReports.map(entry => entry.path),
         ...lastPlan === undefined ? {} : { last_plan: lastPlan },
+        cold_start: coldStart,
         counts: {
           experiments: experiments.length,
           commits: git === null ? 0 : git.commits.length,

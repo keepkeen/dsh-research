@@ -71,6 +71,7 @@ test('meeting_material aggregates windowed evidence from every source', async ()
     assert.equal(value.previous_reports.length, 1)
     assert.equal(value.last_plan, '- finish ablation\n- read two papers')
     assert.equal(value.counts.experiments, 1)
+    assert.equal(value.cold_start, false)
     assert.match(text, /Follow-ups from the previous report/)
     assert.match(text, /exp-new new-run/)
   } finally {
@@ -78,14 +79,17 @@ test('meeting_material aggregates windowed evidence from every source', async ()
   }
 })
 
-test('meeting_material works in an empty workspace and validates since', async () => {
+test('meeting_material flags cold start in an empty workspace and validates since', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-research-meeting-'))
   try {
     const { tools } = boot()
-    const { value } = await callTool(tools, 'meeting_material', { since: '2026-08-01' }, { agent: fakeAgent(dir) })
+    const { value, text } = await callTool(tools, 'meeting_material', { since: '2026-08-01' }, { agent: fakeAgent(dir) })
     assert.equal(value.since, new Date('2026-08-01').toISOString())
     assert.deepEqual(value.experiments, [])
     assert.equal(value.last_plan, undefined)
+    assert.equal(value.cold_start, true)
+    assert.match(text, /COLD START/)
+    assert.match(text, /backfill key runs.*exp_record/)
     await assert.rejects(
       callTool(tools, 'meeting_material', { since: 'not-a-date' }, { agent: fakeAgent(dir) }),
       /unparsable "since"/,

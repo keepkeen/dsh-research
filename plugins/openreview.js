@@ -176,9 +176,18 @@ export function apply(ctx, config = {}) {
         searchOne(V1, paramsV1, options),
       ])
 
+      // Interleave the two API generations instead of exhausting one first:
+      // v1 carries pre-2024 venue submissions (with outcome-bearing labels)
+      // while v2 search pads with dblp/CoRR mirror notes — v2-first
+      // concatenation buries the actual conference hits.
+      const interleaved = []
+      for (let index = 0; index < Math.max(v1Notes.length, v2Notes.length); index += 1) {
+        if (index < v1Notes.length) interleaved.push(v1Notes[index])
+        if (index < v2Notes.length) interleaved.push(v2Notes[index])
+      }
       const seen = new Set()
       const results = []
-      for (const note of [...v2Notes, ...v1Notes]) {
+      for (const note of interleaved) {
         const row = scope === 'papers' ? paperRow(note) : discussionRow(note)
         const key = scope === 'papers' ? row.forum : `${row.forum}:${row.url}`
         if (key === '' || seen.has(key)) continue

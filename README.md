@@ -217,6 +217,12 @@ node --test "tests/*.test.mjs"    # 43 项,走真实公开 API(arXiv/OpenAlex/Op
 </details>
 
 <details>
+<summary><b>组会 PPT 的"视觉质检"需要什么条件?</b></summary>
+
+分两层:**结构化校验**(随 group-meeting 技能自带的 `pptd_lint.py`,查元素越界/表格行高失衡/全网格边框/文字溢出)零依赖、总是执行;**截图目检**需要 agent-browser + Chrome 能在会话里启动——沙箱环境通常起不来,技能会先探针、失败就明说"目检跳过,已做结构化校验",不会中途炸掉,也不会在会话里偷偷 `npm install`。
+</details>
+
+<details>
 <summary><b>断网能用吗?</b></summary>
 
 实验台账、组会素材聚合、LaTeX 编译(宏包已缓存时)不需要网。文献检索/核验需要网;断网时核验会把 id 标为 unverifiable 并放行,不会卡死你。
