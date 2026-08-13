@@ -1,0 +1,24 @@
+# dsh-research host-plane additions for the `web` profile.
+# Installed at ~/.dsh/profiles/web/cordis.patch.yml (install.sh copies it).
+#
+# Everything agent-plane (paper tools, pdf, experiment ledger, citation
+# guard, memory MCP, terminals) lives in the `research` agent preset instead,
+# so other presets stay untouched.
+
+# Scheduled reminders + wall-clock context (the repo's web-schedule example):
+# lets research sessions set arXiv-digest style reminders and know the time.
+- insert:
+    - id: time-context
+      name: '@deepseek-ai/dsh-time-context'
+
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+
+# Open full-text session search on first use with a durable index, so
+# tool-session-query's session_search/session_event_search work ("which
+# session ran that sweep?"). The base composition ships path=':memory:',
+# openAt='never' (search disabled); a patch replaces the whole config.
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('storages', 'session-query.sqlite')
+    openAt: first-search

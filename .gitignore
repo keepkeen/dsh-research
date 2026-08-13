@@ -1,0 +1,18 @@
+# Vendored PPT engine: cloned by install.mjs, never committed here
+# (third-party repo with its own license and history).
+vendor/
+
+# The open-kimi-ppt skill entry is a symlink/copy install.mjs creates
+# from vendor/.
+skills/open-kimi-ppt
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+
+# Logs and scratch output
+*.log
+.qa-images/
