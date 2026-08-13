@@ -1,0 +1,66 @@
+# dsh-research CLI profile patch — the terminal counterpart of the web
+# preset. Installed by install.mjs as
+# $DSH_HOME/profiles/research/cordis.patch.yml ({{DSH_RESEARCH_ROOT}} is
+# rendered to the checkout path), over the base + headless bundles, so
+#
+#   dsh --profile research "帮我查一下 XX 方向的最新论文"
+#
+# runs one research task straight from the terminal. Headless mounts no
+# agent preset, so the research rows register globally here — this profile
+# runs exactly one agent per invocation, which is what a global registration
+# covers.
+#
+# Not carried over from the web preset: terminal_* tools and session-query
+# (one-shot runs have no persistent terminals and little cross-session
+# recall), and plan mode (a web UI affordance).
+
+- insert:
+    - id: research-papers
+      name: {{DSH_RESEARCH_ROOT}}/plugins/papers.js
+
+    - id: research-pdf
+      name: {{DSH_RESEARCH_ROOT}}/plugins/pdf.js
+
+    - id: research-experiment
+      name: {{DSH_RESEARCH_ROOT}}/plugins/experiment.js
+
+    - id: research-citation-guard
+      name: {{DSH_RESEARCH_ROOT}}/plugins/citation-guard.js
+      config:
+        enforce: true
+
+    - id: research-latex
+      name: {{DSH_RESEARCH_ROOT}}/plugins/latex.js
+
+    - id: research-openreview
+      name: {{DSH_RESEARCH_ROOT}}/plugins/openreview.js
+
+    - id: research-deadlines
+      name: {{DSH_RESEARCH_ROOT}}/plugins/deadlines.js
+
+    - id: research-meeting
+      name: {{DSH_RESEARCH_ROOT}}/plugins/meeting.js
+
+    # Research memory (knowledge graph over MCP), shared with the web
+    # preset's store so both surfaces remember the same things.
+    - id: research-memory
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: memory
+        transport: stdio
+        command: npx
+        args: ['-y', '@modelcontextprotocol/server-memory@2026.7.4']
+        env:
+          MEMORY_FILE_PATH: !!js (process.env.DSH_HOME ?? `${process.env.HOME}/.dsh`) + '/storages/research-memory.jsonl'
+
+# Literature work needs page/PDF retrieval, not only search snippets.
+- id: tool-web
+  config:
+    fetch: true
+    searchTimeoutMs: 60000
+
+# Bundle the research skills beside the default project/user skill roots.
+- id: skill-filesystem
+  config:
+    customSkillDirs:
+      - {{DSH_RESEARCH_ROOT}}/skills

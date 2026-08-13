@@ -52,7 +52,16 @@
 git clone https://github.com/keepkeen/dsh-research.git && cd dsh-research && node install.mjs
 ```
 
-装完重启 `dsh web`,新建会话时把预设换成**「科研模式」**,开聊。
+装完之后,**三种打开方式**任选:
+
+| 方式 | 命令 | 适合 |
+|---|---|---|
+| 🌐 Web UI | `dsh web` → 新建会话选**「科研模式」** | 日常主力,功能最全(预设切换、会话管理) |
+| 💻 交互式 TUI | `node client/research-tui.mjs` | 不想离开终端;流式输出、工具审批、提问全在终端里答 |
+| 🖥️ 桌面窗口 | `node client/research-app.mjs` | 想要"客户端"的感觉:独立 app 窗口(借用你已装的 Chrome/Edge),关窗自动收拾 |
+| ⚡ 一次性任务 | `dsh --profile research "帮我查XX论文"` | 脚本/管道里跑单个任务,跑完即走 |
+
+TUI 里:运行中直接输入 = 实时改指令(steer),`Ctrl+C` 中断当前回合,`/new` 新会话,`/exit` 退出;工具审批(y/N)和模型提问都在终端里直接回答。TUI 和桌面窗口会自动找正在运行的服务器,没有就自己拉一个、退出时自己关掉。
 
 <details>
 <summary>安装器都干了什么?(点开看)</summary>
@@ -61,7 +70,8 @@ git clone https://github.com/keepkeen/dsh-research.git && cd dsh-research && nod
 2. 克隆可选的 PPT 引擎([open-kimi-ppt-skill](https://github.com/WangEn/open-kimi-ppt-skill),约 150MB,不想要加 `--no-ppt`),并把它的技能链接到它约定的位置 `~/.agents/skills/open-kimi-ppt`;
 3. 把「科研模式」预设(填好本机绝对路径)写到 `~/.dsh/.agent-presets/research/`;
 4. 用 dsh 自己的 `dsh plugin` 命令补装两个官方工具包(持久终端、会话检索);
-5. 装 web profile 补丁(定时提醒、时间感知、会话全文索引)。
+5. 装 web profile 补丁(定时提醒、时间感知、会话全文索引);
+6. 建终端专用的 `research` profile(`dsh --profile research "任务"` 直接用,科研插件全量可用)。
 
 全程幂等,重复跑只会更新自己的东西;你自己改过的配置会跳过并提示手动合并。卸载见 [FAQ](#-常见问题)。
 
@@ -175,13 +185,18 @@ PPT 引擎借鉴(实际是直接采用)了社区逆向 Kimi Slides 的 [open-kim
 
 ```
 dsh(不动它)
- └─ 「科研模式」agent preset      ← 一份 YAML,声明这个模式有哪些工具
-     ├─ 8 个插件(纯 ESM JS,零 npm 依赖,直连公开 API)
-     ├─ 5 个技能(SKILL.md,教 Agent 按科研纪律干活)
-     └─ 1 个记忆 MCP 服务器
+ ├─ 「科研模式」agent preset      ← Web 会话组合:一份 YAML 声明这个模式有哪些工具
+ │   ├─ 8 个插件(纯 ESM JS,零 npm 依赖,直连公开 API)
+ │   ├─ 5 个技能(SKILL.md,教 Agent 按科研纪律干活;组会技能自带 pptd_lint.py)
+ │   └─ 1 个记忆 MCP 服务器
+ ├─ `research` CLI profile        ← 终端一次性任务:同一批插件的 headless 组合
+ └─ client/                       ← TUI 与桌面窗口:走 dsh web 的 /api + WebSocket 事件流
+     ├─ research-tui.mjs            流式渲染、终端内审批/提问、steer(零依赖)
+     ├─ research-app.mjs            Chrome/Edge app 模式窗口(Win/mac/Linux)
+     └─ lib/harness.mjs             服务器发现/拉起 + RPC + 双下行流
 ```
 
-dsh 的哲学是 "everything is a plugin",这个仓库就是它的一次实践:**新模式 = 一份预设 YAML + 一堆按官方接口写的插件**。插件零 npm 依赖(只用 Node 内建 + fetch),所以没有版本地狱;卸载 = 删两个目录,dsh 完好如初。
+dsh 的哲学是 "everything is a plugin",这个仓库就是它的一次实践:**新模式 = 一份预设 YAML + 一堆按官方接口写的插件**;TUI/桌面客户端也没有私有协议,说的就是浏览器同款 API。插件零 npm 依赖(只用 Node 内建 + fetch),所以没有版本地狱;卸载 = 删两个目录,dsh 完好如初。
 
 ## 🖥️ 平台与可选依赖
 
@@ -192,7 +207,7 @@ dsh 的哲学是 "everything is a plugin",这个仓库就是它的一次实践:*
 | PDF 提取 | poppler(或 [MinerU](https://github.com/opendatalab/MinerU),装了优先用) | `brew install poppler` | `scoop install poppler` |
 | LaTeX 编译 | tectonic(或 TeX Live) | `brew install tectonic` | `winget install Tectonic.Tectonic` |
 
-缺了也不会坏:对应工具会返回清晰的安装提示。Windows 下持久终端(PTY)依赖 POSIX 环境,建议在 WSL 里用,其余功能不受影响。
+缺了也不会坏:对应工具会返回清晰的安装提示。Windows 下持久终端(PTY)依赖 POSIX 环境,建议在 WSL 里用,其余功能不受影响。TUI 需要支持 ANSI 的终端(Windows Terminal / VS Code 终端都可以);桌面窗口在 Windows 上自动找 Chrome/Edge/Brave 的标准安装路径,都没有就退回默认浏览器打开。
 
 ## 🧪 测试
 
@@ -207,7 +222,7 @@ node --test "tests/*.test.mjs"    # 43 项,走真实公开 API(arXiv/OpenAlex/Op
 <details>
 <summary><b>怎么卸载?</b></summary>
 
-删 `~/.dsh/.agent-presets/research/`、`~/.agents/skills/open-kimi-ppt` 和这个仓库目录;把 `~/.dsh/profiles/web/cordis.patch.yml` 改回 `[]`。dsh 本体不受任何影响。
+删 `~/.dsh/.agent-presets/research/`、`~/.dsh/profiles/research/`、`~/.agents/skills/open-kimi-ppt` 和这个仓库目录;把 `~/.dsh/profiles/web/cordis.patch.yml` 改回 `[]`。dsh 本体不受任何影响。
 </details>
 
 <details>

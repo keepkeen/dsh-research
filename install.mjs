@@ -189,4 +189,32 @@ if (!patchOwned) {
   ok(`profile patch installed -> ${patchTarget}`)
 }
 
-console.log(`\nDone. Restart \`dsh ${PROFILE}\` and pick \u300c\u79d1\u7814\u6a21\u5f0f\u300d (Research mode) for new sessions.\n`)
+// ── 6. the `research` CLI profile (one-shot terminal runs) ──────────────────
+
+const cliProfileDir = join(DSH_HOME, 'profiles', 'research')
+const cliPatchTarget = join(cliProfileDir, 'cordis.patch.yml')
+const cliPatch = readFileSync(join(ROOT, 'patches', 'research-cli.cordis.patch.yml'), 'utf8')
+  .replaceAll('{{DSH_RESEARCH_ROOT}}', yamlPath(ROOT))
+const cliOwned = !existsSync(cliPatchTarget) || readFileSync(cliPatchTarget, 'utf8').includes('dsh-research')
+if (!cliOwned) {
+  warn(`SKIPPED ${cliProfileDir}: a foreign 'research' profile already exists there.`)
+} else if (CHECK) {
+  todo(`would install CLI profile -> ${cliProfileDir} (usage: dsh --profile research "<task>")`)
+} else {
+  mkdirSync(cliProfileDir, { recursive: true })
+  writeFileSync(join(cliProfileDir, 'package.json'), `${JSON.stringify({
+    name: 'dsh-profile-research',
+    private: true,
+    dependencies: {},
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'] } },
+  }, null, 2)}\n`)
+  writeFileSync(join(cliProfileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
+  writeFileSync(join(cliProfileDir, 'cordis.yml'), '# dsh profile root — composed from bundle patches; edit cordis.patch.yml.\n[]\n')
+  writeFileSync(cliPatchTarget, cliPatch)
+  ok(`CLI profile installed -> ${cliProfileDir}`)
+}
+
+console.log(`\nDone. Three ways to use it:
+  \u2022 Web UI:   restart \`dsh web\`, pick \u300c\u79d1\u7814\u6a21\u5f0f\u300d for new sessions
+  \u2022 Terminal: dsh --profile research "\u5e2e\u6211\u67e5\u4e00\u4e0b XX \u65b9\u5411\u7684\u6700\u65b0\u8bba\u6587"
+  \u2022 TUI/App:  node ${join(ROOT, 'client', 'research-tui.mjs')}  (or research-app.mjs)\n`)
