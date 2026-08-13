@@ -58,7 +58,7 @@ git clone https://github.com/keepkeen/dsh-research.git && cd dsh-research && nod
 <summary>安装器都干了什么?(点开看)</summary>
 
 1. 检查 `dsh` 和 `git` 在不在;
-2. 克隆可选的 PPT 引擎([open-kimi-ppt-skill](https://github.com/WangEn/open-kimi-ppt-skill),约 150MB,不想要加 `--no-ppt`);
+2. 克隆可选的 PPT 引擎([open-kimi-ppt-skill](https://github.com/WangEn/open-kimi-ppt-skill),约 150MB,不想要加 `--no-ppt`),并把它的技能链接到它约定的位置 `~/.agents/skills/open-kimi-ppt`;
 3. 把「科研模式」预设(填好本机绝对路径)写到 `~/.dsh/.agent-presets/research/`;
 4. 用 dsh 自己的 `dsh plugin` 命令补装两个官方工具包(持久终端、会话检索);
 5. 装 web profile 补丁(定时提醒、时间感知、会话全文索引)。
@@ -207,13 +207,13 @@ node --test "tests/*.test.mjs"    # 43 项,走真实公开 API(arXiv/OpenAlex/Op
 <details>
 <summary><b>怎么卸载?</b></summary>
 
-删 `~/.dsh/.agent-presets/research/` 和这个仓库目录;把 `~/.dsh/profiles/web/cordis.patch.yml` 改回 `[]`。dsh 本体不受任何影响。
+删 `~/.dsh/.agent-presets/research/`、`~/.agents/skills/open-kimi-ppt` 和这个仓库目录;把 `~/.dsh/profiles/web/cordis.patch.yml` 改回 `[]`。dsh 本体不受任何影响。
 </details>
 
 <details>
 <summary><b>PPT 引擎的版权是什么情况?</b></summary>
 
-`open-kimi-ppt-skill` 是社区对 Kimi Slides 的逆向实现(MIT 协议),原作者后来因版权顾虑清空了自己的仓库,安装器克隆的是存活 fork。介意的话:装的时候加 `--no-ppt`,或事后删掉 `vendor/` 和 `skills/open-kimi-ppt`——组会技能会自动降级为只出 markdown 报告 + 讲稿。
+`open-kimi-ppt-skill` 是社区对 Kimi Slides 的逆向实现(MIT 协议),原作者后来因版权顾虑清空了自己的仓库,安装器克隆的是存活 fork。介意的话:装的时候加 `--no-ppt`,或事后删掉 `vendor/` 和 `~/.agents/skills/open-kimi-ppt`——组会技能会自动降级为只出 markdown 报告 + 讲稿。
 </details>
 
 <details>

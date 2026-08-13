@@ -39,7 +39,14 @@ const PROFILE = profileFlag !== -1 && args[profileFlag + 1] !== undefined ? args
 
 const PPT_REPO = 'https://github.com/WangEn/open-kimi-ppt-skill.git'
 const VENDOR_PPT = join(ROOT, 'vendor', 'open-kimi-ppt-skill')
-const SKILL_LINK = join(ROOT, 'skills', 'open-kimi-ppt')
+// The PPT skill must live at ~/.agents/skills/open-kimi-ppt: its SKILL.md
+// hardcodes that path in the export/QA commands the model runs, and dsh scans
+// ~/.agents/skills by default. Any other location makes the model chase a
+// directory that does not exist.
+const AGENTS_SKILLS = process.env.DSH_AGENTS_HOME !== undefined
+  ? join(process.env.DSH_AGENTS_HOME, 'skills')
+  : join(homedir(), '.agents', 'skills')
+const SKILL_LINK = join(AGENTS_SKILLS, 'open-kimi-ppt')
 const TOOL_PACKAGES = [
   '@deepseek-ai/dsh-tool-terminal@0.0.1-rc.5',
   '@deepseek-ai/dsh-tool-session-query@0.0.1-rc.1',
@@ -110,17 +117,18 @@ if (!NO_PPT && existsSync(vendoredSkill)) {
     }
   })()
   if (linkState !== null && (linkState.isSymbolicLink() || linkState.isDirectory())) {
-    ok('skills/open-kimi-ppt already wired')
+    ok(`PPT skill already wired at ${SKILL_LINK}`)
   } else if (CHECK) {
-    todo('would link skills/open-kimi-ppt -> vendor/open-kimi-ppt-skill/skills/open-kimi-ppt')
+    todo(`would link ${SKILL_LINK} -> vendor/open-kimi-ppt-skill/skills/open-kimi-ppt`)
   } else {
+    mkdirSync(AGENTS_SKILLS, { recursive: true })
     try {
       // Junctions work on Windows without admin rights; POSIX gets a symlink.
       symlinkSync(vendoredSkill, SKILL_LINK, IS_WINDOWS ? 'junction' : 'dir')
-      ok('skills/open-kimi-ppt linked')
+      ok(`PPT skill linked at ${SKILL_LINK}`)
     } catch {
       cpSync(vendoredSkill, SKILL_LINK, { recursive: true })
-      ok('skills/open-kimi-ppt copied (symlink unavailable)')
+      ok(`PPT skill copied to ${SKILL_LINK} (symlink unavailable)`)
     }
   }
 }
