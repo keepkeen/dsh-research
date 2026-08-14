@@ -12,18 +12,21 @@
  *   node client/research-tui.mjs --preset NAME   agent preset (default: research)
  *   node client/research-tui.mjs --plain         no colors / ASCII symbols
  *
- * In-chat commands: /new  /cancel  /last  /help  /exit
- * Keys: Esc interrupts the current turn (work done so far is kept);
- * Ctrl+C interrupts when running, clears the draft when typing, and exits
- * on a second press when idle — it never quits in one keystroke.
- * Typing while the agent is running steers it (message lands mid-turn).
- * NO_COLOR / non-TTY output degrades to plain text.
+ * In-chat commands: /new  /cancel  /last  /help  /exit — typing '/' on an
+ * empty line pops the menu, Tab completes.
+ * Keys: Esc interrupts the current turn (work done so far is kept; Esc Esc
+ * clears the draft when idle); Ctrl+C interrupts when running, clears the
+ * draft when typing, and exits on a second press when idle — it never quits
+ * in one keystroke. Multi-line input: end a line with \ to continue, or
+ * Ctrl+J for a hard newline; multi-line pastes stay one message (bracketed
+ * paste). Typing while the agent is running steers it (message lands
+ * mid-turn). NO_COLOR / non-TTY output degrades to plain text.
  *
  * Zero dependencies; Node >= 22; macOS / Linux / Windows (ANSI-capable
  * terminal — Windows Terminal or VS Code terminal work).
  */
 
-import { createInterface, emitKeypressEvents, cursorTo, clearLine } from 'node:readline'
+import { createInterface, cursorTo, clearLine } from 'node:readline'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeSync } from 'node:fs'
@@ -34,6 +37,10 @@ import {
   createMarkdownStream, displayWidth,
   briefLine, previewLines, formatDuration, formatTokens,
 } from './lib/tui-render.mjs'
+import {
+  SLASH_COMMANDS, completeSlash, continuationFromKey, isDoubleEscape,
+  shouldPopSlashMenu, foldLine, pastedLineCount,
+} from './lib/tui-input.mjs'
 
 // ── arguments ────────────────────────────────────────────────────────────────
 
@@ -58,17 +65,23 @@ const sym = pickSymbols(PLAIN ? false : caps.utf8)
 const tty = process.stdout.isTTY === true
 const columns = () => process.stdout.columns ?? 100
 const PROMPT = style.cyan(`${sym.user} `)
+const CONTINUE_PROMPT = style.dim(`${sym.more} `)
 
 function setTitle(text) {
   if (tty) process.stdout.write(`\u001b]0;${text}\u0007`)
 }
 
-// Restore the terminal on every exit path (SGR reset + visible cursor); a
-// left-dirty terminal is the fastest way to look broken.
+// Bracketed paste makes multi-line pastes arrive between paste-start /
+// paste-end keys instead of as a burst of Enter presses (benchmark P0-6).
+if (tty) process.stdout.write('\u001b[?2004h')
+
+// Restore the terminal on every exit path (SGR reset + visible cursor +
+// bracketed paste off); a left-dirty terminal is the fastest way to look
+// broken.
 process.on('exit', () => {
   if (tty) {
     try {
-      writeSync(1, '\u001b[0m\u001b[?25h')
+      writeSync(1, '\u001b[0m\u001b[?25h\u001b[?2004l')
     } catch {
       // Nothing to restore onto (stdout already gone).
     }
@@ -411,12 +424,75 @@ line(style.bold('dsh-research TUI') + style.dim(` · ${baseUrl}${child === null 
 line(style.dim('/help 查看命令;Esc 中断当前回合;运行中输入即 steer'))
 await newSession()
 
-// The keypress tap must register before createInterface so it runs ahead of
-// readline's own echo — it clears the status line before a typed character
-// lands, and gives Esc its interrupt semantics.
-emitKeypressEvents(process.stdin)
-process.stdin.on('keypress', (_str, key) => {
-  if (key === undefined || key.ctrl === true || key.meta === true) return
+// ── input composing: multi-line drafts, paste safety, slash menu ────────────
+
+// A draft can span lines: earlier lines wait here while the last one is still
+// on the readline row (benchmark P0-6).
+let draftLines = []
+let pasting = false // between paste-start and paste-end keys
+let continuation = false // the coming 'line' event continues the draft
+// Ctrl+J (LF) inserts a newline — but only once a CR ('return') keypress has
+// proven this terminal distinguishes the two; where CR arrives translated to
+// LF, every Enter must keep submitting.
+let sawReturnKey = false
+
+function resetDraft() {
+  draftLines = []
+  if (rl !== null) rl.setPrompt(PROMPT)
+}
+
+function showSlashMenu() {
+  clearTailArea()
+  clearPromptLine()
+  for (const [command, description] of SLASH_COMMANDS) {
+    process.stdout.write(`  ${style.cyan(command.padEnd(8))} ${style.dim(description)}\n`)
+  }
+  rl.prompt(true)
+}
+
+rl = createInterface({
+  input: process.stdin,
+  output: process.stdout,
+  prompt: PROMPT,
+  completer: completeSlash,
+})
+if (tty) rl.prompt()
+
+// The keypress tap is PREPENDED so it runs ahead of readline's own handler —
+// it clears the status line before a typed character lands, sets the
+// continuation flag before 'line' fires, and gives Esc its interrupt
+// semantics. Crucially the decoder must be the one createInterface installed:
+// it carries the 500ms escape-code timeout, without which a bare Esc never
+// surfaces until the next keystroke arrives. A fast Esc Esc reaches us merged
+// as a single meta+escape keypress.
+let lastEscAt = 0
+process.stdin.prependListener('keypress', (str, key) => {
+  if (key === undefined) return
+  if (key.name === 'paste-start') {
+    pasting = true
+    return
+  }
+  if (key.name === 'paste-end') {
+    pasting = false
+    const count = pastedLineCount(draftLines, rl?.line ?? '')
+    if (count >= 2 && tty) {
+      clearPromptLine()
+      process.stdout.write(style.dim(`[已粘贴 ${count} 行,Enter 发送 / Ctrl+C 清空]`) + '\n')
+      rl.prompt(true)
+    }
+    return
+  }
+  const now = Date.now()
+  const next = continuationFromKey(key, { pasting, sawReturnKey })
+  sawReturnKey = next.sawReturnKey
+  if (next.continuation) continuation = true
+  if (pasting) {
+    if (running && statusShown) {
+      clearPromptLine()
+      typingDuringRun = true
+    }
+    return
+  }
   if (key.name === 'escape') {
     if (awaitingAnswer !== null) {
       answerPending('') // Esc on a card = deny/skip, never an interrupt
@@ -426,8 +502,23 @@ process.stdin.on('keypress', (_str, key) => {
       void rpc(baseUrl, 'session.cancel', { sessionId })
         .then(() => line(style.yellow(`${sym.stop} 已请求中断(已生成的内容保留)`)))
         .catch(() => line(style.dim('→ 中断请求失败')))
+      return
     }
+    // Idle: Esc Esc clears the draft (benchmark P1-3).
+    if (isDoubleEscape(key, lastEscAt, now) && rl !== null && (rl.line !== '' || draftLines.length > 0)) {
+      resetDraft()
+      rl.write(null, { ctrl: true, name: 'e' })
+      rl.write(null, { ctrl: true, name: 'u' })
+    }
+    lastEscAt = now
     return
+  }
+  if (key.ctrl === true || key.meta === true) return
+  // '/' on an empty draft pops the command menu (benchmark P0-7).
+  if (shouldPopSlashMenu(str, { line: rl?.line ?? '', draftCount: draftLines.length, awaiting: awaitingAnswer !== null }) && tty) {
+    setImmediate(() => {
+      if (rl.line === '/') showSlashMenu()
+    })
   }
   if (running && statusShown) {
     clearPromptLine()
@@ -436,16 +527,27 @@ process.stdin.on('keypress', (_str, key) => {
   }
 })
 
-rl = createInterface({ input: process.stdin, output: process.stdout, prompt: PROMPT })
-if (tty) rl.prompt()
-
 rl.on('line', (input) => {
-  const text = input.trim()
-  typingDuringRun = false
   if (awaitingAnswer !== null) {
-    answerPending(text)
+    typingDuringRun = false
+    answerPending(input.trim())
     return
   }
+  // Multi-line composing: a paste newline or Ctrl+J queues the line; a
+  // trailing backslash asks to continue on the next line.
+  const folded = foldLine(draftLines, input, { continuation })
+  continuation = false
+  if (folded.kind === 'continue') {
+    draftLines = folded.lines
+    if (tty) {
+      rl.setPrompt(CONTINUE_PROMPT)
+      if (!pasting) rl.prompt()
+    }
+    return
+  }
+  const text = folded.text
+  resetDraft()
+  typingDuringRun = false
   void (async () => {
     try {
       if (text === '') {
@@ -453,8 +555,9 @@ rl.on('line', (input) => {
       } else if (text === '/exit' || text === '/quit') {
         await shutdown(0)
       } else if (text === '/help') {
-        line(style.dim('/new 新会话 · /cancel 中断回合 · /last 最近一次工具完整输出 · /exit 退出'))
-        line(style.dim('Esc 中断当前回合;Ctrl+C 运行中=中断、空闲两次=退出;运行中直接输入 = steer'))
+        line(style.dim(SLASH_COMMANDS.map(([command, description]) => `${command} ${description}`).join(' · ')))
+        line(style.dim('Esc 中断当前回合(Esc Esc 清空草稿);Ctrl+C 运行中=中断、空闲两次=退出;运行中直接输入 = steer'))
+        line(style.dim('多行:行尾 \\ 续行,或 Ctrl+J 插入换行;多行粘贴不会被拆开发送;Tab 补全命令'))
       } else if (text === '/last') {
         if (lastToolOutput === null) {
           line(style.dim('还没有工具输出'))
@@ -514,7 +617,8 @@ rl.on('SIGINT', () => {
       setTimeout(() => { runInterrupts = 0 }, 3_000)
       return
     }
-    if (rl.line !== '') {
+    if (rl.line !== '' || draftLines.length > 0) {
+      resetDraft()
       rl.write(null, { ctrl: true, name: 'e' })
       rl.write(null, { ctrl: true, name: 'u' })
       return

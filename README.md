@@ -61,7 +61,7 @@ git clone https://github.com/keepkeen/dsh-research.git && cd dsh-research && nod
 | 🖥️ 桌面窗口 | `node client/research-app.mjs` | 想要"客户端"的感觉:独立 app 窗口(借用你已装的 Chrome/Edge),关窗自动收拾 |
 | ⚡ 一次性任务 | `dsh --profile research "帮我查XX论文"` | 脚本/管道里跑单个任务,跑完即走 |
 
-TUI 里:回复按 markdown 流式渲染(标题/加粗/行内代码/列表着色,代码块原样保留、可干净复制,`diff` 块按行着色);等待时有 spinner + 耗时 + 中断提示;工具行带参数摘要、耗时和成败图标,长输出自动截断(失败看尾部),`/last` 查看最近一次工具完整输出。运行中直接输入 = 实时改指令(steer);`Esc` 中断当前回合(保留已生成内容),`Ctrl+C` 运行中=中断、有草稿=清空、空闲连按两次=退出;`/new` 新会话,`/exit` 退出;工具审批(y/N)和模型提问都在终端里直接回答。TUI 和桌面窗口会自动找正在运行的服务器,没有就自己拉一个、退出时自己关掉。
+TUI 里:回复按 markdown 流式渲染(标题/加粗/行内代码/列表着色,代码块原样保留、可干净复制,`diff` 块按行着色);等待时有 spinner + 耗时 + 中断提示;工具行带参数摘要、耗时和成败图标,长输出自动截断(失败看尾部),`/last` 查看最近一次工具完整输出。输入 `/` 立刻弹出命令菜单,Tab 补全;`\`+Enter 或 Ctrl+J 多行输入,多行粘贴不会被拆成多条消息。运行中直接输入 = 实时改指令(steer);`Esc` 中断当前回合(保留已生成内容),空闲时 Esc Esc 清空草稿;`Ctrl+C` 运行中=中断、有草稿=清空、空闲连按两次=退出;`/new` 新会话,`/exit` 退出;工具审批(y/N)和模型提问都在终端里直接回答。TUI 和桌面窗口会自动找正在运行的服务器,没有就自己拉一个、退出时自己关掉。
 
 <details>
 <summary>安装器都干了什么?(点开看)</summary>
@@ -193,7 +193,7 @@ dsh(不动它)
  └─ client/                       ← TUI 与桌面窗口:走 dsh web 的 /api + WebSocket 事件流
      ├─ research-tui.mjs            流式渲染、终端内审批/提问、steer(零依赖)
      ├─ research-app.mjs            Chrome/Edge app 模式窗口(Win/mac/Linux)
-     └─ lib/harness.mjs             服务器发现/拉起 + RPC + 双下行流
+     └─ lib/                        harness(发现/RPC) · tui-render · tui-input
 ```
 
 dsh 的哲学是 "everything is a plugin",这个仓库就是它的一次实践:**新模式 = 一份预设 YAML + 一堆按官方接口写的插件**;TUI/桌面客户端也没有私有协议,说的就是浏览器同款 API。插件零 npm 依赖(只用 Node 内建 + fetch),所以没有版本地狱;卸载 = 删两个目录,dsh 完好如初。
@@ -212,7 +212,7 @@ dsh 的哲学是 "everything is a plugin",这个仓库就是它的一次实践:*
 ## 🧪 测试
 
 ```sh
-node --test "tests/*.test.mjs"    # 43 项,走真实公开 API(arXiv/OpenAlex/OpenReview/ccfddl)
+node --test "tests/*.test.mjs"    # 插件走真实公开 API;TUI 渲染/输入为纯函数单测
 ```
 
 除单元测试外,每个工具都在真实的 dsh Web 会话里被真实模型端到端调用验证过(工具注册、模型调用、守门拒绝→自动补救→重试的完整闭环)。

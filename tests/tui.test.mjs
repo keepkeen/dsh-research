@@ -6,6 +6,10 @@ import {
   createMdState, renderMdLine, createMarkdownStream,
   briefLine, previewLines, truncateDisplay, displayWidth, formatDuration, formatTokens,
 } from '../client/lib/tui-render.mjs'
+import {
+  SLASH_COMMANDS, completeSlash, continuationFromKey, isDoubleEscape,
+  shouldPopSlashMenu, foldLine, pastedLineCount,
+} from '../client/lib/tui-input.mjs'
 
 let nextSeq = 0
 const ev = (type, data, { seq = nextSeq += 1, time = 1000 + seq } = {}) => ({ type, seq, time, data })
@@ -270,3 +274,59 @@ test('createStyles is a pass-through without color and paints with 16-color SGR'
   assert.equal(on.dim('x'), '\u001b[90mx\u001b[0m')
   assert.ok(pickSymbols(true).ok !== pickSymbols(false).ok)
 })
+
+test('completeSlash filters prefixes and falls back to the full list', () => {
+  assert.deepEqual(completeSlash('hello'), [[], 'hello'])
+  assert.deepEqual(completeSlash('/l'), [['/last'], '/l'])
+  assert.deepEqual(completeSlash('/zzz')[0], SLASH_COMMANDS.map(([command]) => command))
+  assert.ok(SLASH_COMMANDS.some(([command]) => command === '/help'))
+})
+
+test('foldLine continues on trailing backslash and on an explicit continuation', () => {
+  assert.deepEqual(foldLine([], 'hello\\', { continuation: false }), { kind: 'continue', lines: ['hello'] })
+  assert.deepEqual(foldLine(['hello'], 'world', { continuation: true }), { kind: 'continue', lines: ['hello', 'world'] })
+  assert.deepEqual(foldLine(['hello'], 'world', { continuation: false }), { kind: 'submit', text: 'hello\nworld' })
+  // A trailing escaped backslash is literal and submits.
+  assert.deepEqual(foldLine([], 'path\\\\', { continuation: false }), { kind: 'submit', text: 'path\\\\' })
+  assert.equal(foldLine(['  a  '], '  ', { continuation: false }).text, 'a')
+})
+
+test('continuationFromKey: paste newlines and Ctrl+J continue; Enter submits', () => {
+  const enter = continuationFromKey({ name: 'enter' }, { pasting: false, sawReturnKey: false })
+  assert.equal(enter.continuation, false)
+  const afterCr = continuationFromKey({ name: 'return' }, { pasting: false, sawReturnKey: false })
+  assert.equal(afterCr.continuation, false)
+  assert.equal(afterCr.sawReturnKey, true)
+  const ctrlJ = continuationFromKey({ name: 'enter' }, { pasting: false, sawReturnKey: true })
+  assert.equal(ctrlJ.continuation, true)
+  const pasteReturn = continuationFromKey({ name: 'return' }, { pasting: true, sawReturnKey: false })
+  assert.equal(pasteReturn.continuation, true)
+  const pasteEnter = continuationFromKey({ name: 'enter' }, { pasting: true, sawReturnKey: false })
+  assert.equal(pasteEnter.continuation, true)
+})
+
+test('isDoubleEscape uses the merged sequence, not the meta flag', () => {
+  const lone = { name: 'escape', sequence: '\u001b', meta: true }
+  const merged = { name: 'escape', sequence: '\u001b\u001b', meta: true }
+  assert.equal(isDoubleEscape(lone, 0, 1_000_000), false)
+  assert.equal(isDoubleEscape(merged, 0, 1_000_000), true)
+  assert.equal(isDoubleEscape(lone, 999_500, 1_000_000), true)
+  assert.equal(isDoubleEscape(lone, 999_000, 1_000_000), false)
+  assert.equal(isDoubleEscape({ name: 'return' }, 999_900, 1_000_000), false)
+})
+
+test('shouldPopSlashMenu only on a fresh idle slash', () => {
+  assert.equal(shouldPopSlashMenu('/', { line: '', draftCount: 0, awaiting: false }), true)
+  assert.equal(shouldPopSlashMenu('/', { line: '/', draftCount: 0, awaiting: false }), false)
+  assert.equal(shouldPopSlashMenu('/', { line: '', draftCount: 1, awaiting: false }), false)
+  assert.equal(shouldPopSlashMenu('/', { line: '', draftCount: 0, awaiting: true }), false)
+  assert.equal(shouldPopSlashMenu('a', { line: '', draftCount: 0, awaiting: false }), false)
+})
+
+test('pastedLineCount does not invent a row for an empty current line', () => {
+  assert.equal(pastedLineCount(['a', 'b'], ''), 2)
+  assert.equal(pastedLineCount(['a'], 'b'), 2)
+  assert.equal(pastedLineCount([], 'only'), 1)
+  assert.equal(pastedLineCount([], ''), 0)
+})
+
