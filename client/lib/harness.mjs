@@ -1,175 +1,71 @@
 /**
- * Shared plumbing for the dsh-research terminal and desktop clients: find or
- * start a dsh web server, speak its /api RPC dialect, answer server-requests,
- * and consume the two WebSocket event downlinks. Zero dependencies; needs
- * Node >= 22 (global fetch + WebSocket). Works on macOS, Linux, and Windows.
+ * DSH Web launch for the desktop and terminal clients. A launch URL is a
+ * credential, not a public address. Only the child that printed it is ours
+ * to stop. Browser logins and terminal API peers never share a cookie.
  */
-
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { stripVTControlCharacters } from 'node:util'
 
-const IS_WINDOWS = process.platform === 'win32'
-
-/**
- * POST one client-request and return the unwrapped result value (throws on
- * business error). `rpcId` may be supplied by the caller — a prompt's rpcId
- * comes back on its user/message event, letting the TUI skip its own echo.
- */
-export async function rpc(baseUrl, method, payload, { signal, rpcId = randomUUID() } = {}) {
-  const response = await fetch(`${baseUrl}/api/${method}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
-    signal,
-  })
-  if (!response.ok) throw new Error(`${method}: HTTP ${response.status}`)
-  const body = await response.json()
-  const result = body?.result
-  if (result?.ok !== true) {
-    const error = result?.error ?? {}
-    throw new Error(`${method}: ${error.code ?? 'error'} — ${error.message ?? JSON.stringify(error)}`)
+/** Keep the mount path (reverse proxies) but never print the launch token. */
+export function parseLaunchUrl(value) {
+  let parsed
+  try { parsed = new URL(value) } catch { throw new Error('Invalid dsh launch URL') }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+  if (parsed.username || parsed.password || parsed.hash ||
+      !(parsed.protocol === 'https:' || (local && parsed.protocol === 'http:'))) {
+    throw new Error('Use HTTPS or a loopback HTTP dsh launch URL without embedded credentials or fragments')
   }
-  return result.value
+  if (parsed.searchParams.size !== 1 || !/^[A-Za-z0-9_-]+$/.test(parsed.searchParams.get('token') ?? '')) {
+    throw new Error('Pass the complete launch URL printed by dsh web --no-open, including ?token=…')
+  }
+  if (!parsed.pathname.endsWith('/')) parsed.pathname += '/'
+  const launchUrl = parsed.href
+  parsed.search = ''
+  return { url: parsed.href, launchUrl }
 }
 
-/**
- * Answer one answerable server-request (approval/question frame) by echoing
- * its rpcId on POST /api/respond.
- */
-export async function respond(baseUrl, rpcId, value) {
-  const response = await fetch(`${baseUrl}/api/respond`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'client-response', rpcId, result: { ok: true, value } }),
-  })
-  if (!response.ok) throw new Error(`respond: HTTP ${response.status}`)
-  return response.json()
-}
-
-/** Whether a dsh web server answers at this base URL. */
-export async function probe(baseUrl, timeoutMs = 2_000) {
-  try {
-    await rpc(baseUrl, 'host.describe', {}, { signal: AbortSignal.timeout(timeoutMs) })
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Find a running dsh web server or start one.
- * @param {{ url?: string, port?: number, quiet?: boolean }} [options]
- *   url    attach to this server only (error when unreachable);
- *   port   port for a spawned server (default 3080, dsh's own default).
- * @returns {Promise<{ url: string, child: import('node:child_process').ChildProcess | null, stop: () => Promise<void> }>}
- */
-export async function ensureServer(options = {}) {
-  const { url, port = 3080, quiet = false } = options
-  const say = quiet ? () => {} : (message) => process.stderr.write(`${message}\n`)
-  if (url !== undefined) {
-    if (!(await probe(url))) throw new Error(`no dsh web server answers at ${url}`)
-    return { url, child: null, stop: async () => {} }
-  }
-  const defaultUrl = `http://127.0.0.1:${port}`
-  if (await probe(defaultUrl)) {
-    say(`attached to running dsh web at ${defaultUrl}`)
-    return { url: defaultUrl, child: null, stop: async () => {} }
-  }
-  say(`starting dsh web at ${defaultUrl} …`)
-  const child = spawn('dsh', ['web', '--port', String(port)], {
-    shell: IS_WINDOWS,
-    stdio: ['ignore', 'ignore', 'pipe'],
+export async function ensureServer({ url = process.env.DSH_RESEARCH_URL, port = 3080, quiet = false } = {}) {
+  if (url !== undefined) return { ...parseLaunchUrl(url), child: null, stop: async () => {} }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Expected --port 1-65535')
+  if (!quiet) process.stderr.write('starting dsh web --no-open on port ' + port + ' …\n')
+  const child = spawn('dsh', ['web', '--no-open', '--port', String(port)], {
+    shell: process.platform === 'win32',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, DSH_TELEMETRY_DISABLED: process.env.DSH_TELEMETRY_DISABLED ?? '1' },
   })
-  let spawnError = null
-  child.once('error', (error) => { spawnError = error })
-  let stderrTail = ''
-  child.stderr.on('data', (chunk) => { stderrTail = (stderrTail + String(chunk)).slice(-2_000) })
-  const deadline = Date.now() + 60_000
-  while (Date.now() < deadline) {
-    if (spawnError !== null) {
-      throw new Error(`could not run \`dsh\`: ${spawnError.message} — install DeepSeek Harness first (npm install -g @deepseek-ai/dsh)`)
-    }
-    if (child.exitCode !== null) {
-      throw new Error(`dsh web exited with code ${child.exitCode}:\n${stderrTail}`)
-    }
-    if (await probe(defaultUrl)) {
-      const stop = async () => {
-        if (child.exitCode !== null) return
-        child.kill()
-        const gone = Date.now() + 5_000
-        while (child.exitCode === null && Date.now() < gone) await sleep(100)
-        if (child.exitCode === null) child.kill('SIGKILL')
-      }
-      return { url: defaultUrl, child, stop }
-    }
-    await sleep(300)
+  const exited = new Promise(resolve => child.once('close', resolve))
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    child.kill()
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5_000)
+    try { await exited } finally { clearTimeout(timer) }
   }
-  child.kill()
-  throw new Error(`dsh web did not become ready within 60s:\n${stderrTail}`)
-}
-
-/**
- * Open one server event downlink (`events.mux` or `events.host`) with
- * automatic reconnection. Frames arrive as server-requests; `onFrame`
- * receives (payload, rpcId) where `payload.type` discriminates.
- * @returns {() => void} disposer closing the stream for good.
- */
-export function openEvents(baseUrl, stream, onFrame, { onStatus } = {}) {
-  const wsUrl = `${baseUrl.replace(/^http/, 'ws')}/api/events.${stream}`
-  let closed = false
-  let socket = null
-  let attempt = 0
-  const connect = () => {
-    if (closed) return
-    socket = new WebSocket(wsUrl)
-    socket.addEventListener('open', () => {
-      attempt = 0
-      onStatus?.('open')
-    })
-    socket.addEventListener('message', (event) => {
-      try {
-        const frame = JSON.parse(String(event.data))
-        if (frame?.type === 'server-request' && frame.payload !== undefined) {
-          onFrame(frame.payload, frame.rpcId)
-        }
-      } catch {
-        // A malformed frame is dropped; the stream itself stays healthy.
-      }
-    })
-    socket.addEventListener('close', () => {
-      onStatus?.('closed')
-      if (closed) return
-      attempt += 1
-      setTimeout(connect, Math.min(500 * attempt, 5_000))
-    })
-    socket.addEventListener('error', () => {
-      // close always follows; reconnection is handled there.
-    })
-  }
-  connect()
-  return () => {
-    closed = true
-    try {
-      socket?.close()
-    } catch {
-      // Already closed sockets throw on double-close in some states; irrelevant here.
-    }
-  }
-}
-
-/**
- * Create one research session (falling back to the default preset when the
- * research preset is not installed).
- * @returns {Promise<{ sessionId: string, agentPreset?: string, fallback: boolean }>}
- */
-export async function createResearchSession(baseUrl, cwd) {
   try {
-    const value = await rpc(baseUrl, 'session.create', { cwd, agentPreset: 'research' })
-    return { ...value, fallback: false }
+    const launch = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('No dsh launch URL within 60s')), 60_000)
+      child.once('close', () => {
+        clearTimeout(timer)
+        reject(new Error('dsh web exited before launch. Check the web profile or use --url for a running server.'))
+      })
+      child.once('error', () => reject(new Error('Could not run dsh. Install @deepseek-ai/dsh and check PATH.')))
+      for (const pipe of [child.stdout, child.stderr]) {
+        let pending = ''
+        pipe.setEncoding('utf8')
+        pipe.on('data', chunk => {
+          if (pending === null) return // keep draining the child pipes
+          pending = (pending + chunk).slice(-16_384)
+          // Wait for the delimiter: a token may span several stdout chunks.
+          const match = stripVTControlCharacters(pending).match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[A-Za-z0-9_-]+(?=\s)/)
+          if (!match) return
+          clearTimeout(timer)
+          pending = null
+          try { resolve(parseLaunchUrl(match[0])) } catch (error) { reject(error) }
+        })
+      }
+    })
+    return { ...launch, child, stop }
   } catch (error) {
-    const value = await rpc(baseUrl, 'session.create', { cwd })
-    return { ...value, fallback: true, fallbackReason: error instanceof Error ? error.message : String(error) }
+    await stop()
+    throw error
   }
 }

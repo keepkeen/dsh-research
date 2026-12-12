@@ -2,11 +2,11 @@
 /**
  * dsh-research desktop launcher — opens the harness Web UI as an app-style
  * window (no tabs, no address bar) using the Chrome/Edge/Chromium/Brave you
- * already have. Finds or starts the dsh web server first; when this launcher
+ * already have. Starts dsh web unless given its full launch URL; when this launcher
  * started the server, closing the window also stops it.
  *
  *   node client/research-app.mjs                 launch
- *   node client/research-app.mjs --url URL       attach to a running server
+ *   node client/research-app.mjs --url URL       full dsh launch URL (or DSH_RESEARCH_URL)
  *   node client/research-app.mjs --port 3080     port when self-starting
  *   node client/research-app.mjs --browser PATH  explicit browser binary
  *   node client/research-app.mjs --check         resolve everything, launch nothing
@@ -19,12 +19,15 @@ import { spawn, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { ensureServer } from './lib/harness.mjs'
+import { ensureServer, parseLaunchUrl } from './lib/harness.mjs'
 
 const args = process.argv.slice(2)
 const flag = (name) => {
   const index = args.indexOf(`--${name}`)
-  return index !== -1 && args[index + 1] !== undefined ? args[index + 1] : undefined
+  if (index < 0) return undefined
+  const value = args[index + 1]
+  if (!value || value.startsWith('--')) throw new Error('Missing value for --' + name)
+  return value
 }
 const CHECK = args.includes('--check')
 
@@ -64,29 +67,35 @@ function findBrowser() {
 /** Open `url` in the system default browser (plain tab fallback). */
 function openDefault(url) {
   if (process.platform === 'darwin') execFileSync('open', [url])
-  else if (process.platform === 'win32') execFileSync('cmd', ['/c', 'start', '', url])
+  else if (process.platform === 'win32') execFileSync('rundll32.exe', ['url.dll,FileProtocolHandler', url])
   else execFileSync('xdg-open', [url])
 }
 
 const browser = findBrowser()
+const supplied = flag('url') ?? process.env.DSH_RESEARCH_URL
 if (CHECK) {
   console.log(`browser: ${browser ?? '(none found — would open the system default browser)'}`)
-  console.log(`server:  ${flag('url') ?? `http://127.0.0.1:${flag('port') ?? '3080'}${' (attach or start)'}`}`)
+  console.log(`server:  ${supplied ? parseLaunchUrl(supplied).url : `http://127.0.0.1:${flag('port') ?? '3080'} (start)`}`)
   process.exit(0)
 }
 
 const portFlag = flag('port')
-const { url, child, stop } = await ensureServer({
-  url: flag('url'),
-  ...portFlag === undefined ? {} : { port: Number.parseInt(portFlag, 10) },
+const { url, launchUrl, child, stop } = await ensureServer({
+  url: supplied,
+  ...portFlag === undefined ? {} : { port: Number(portFlag) },
 })
 
 if (browser === null) {
   console.log('no Chromium-family browser found; opening the default browser instead')
-  openDefault(url)
+  try { openDefault(launchUrl) } catch {
+    await stop()
+    throw new Error('Could not open the default browser')
+  }
   if (child !== null) {
     console.log('server keeps running in this terminal — press Ctrl+C to stop it')
-    process.on('SIGINT', () => { void stop().then(() => process.exit(0)) })
+    const finish = () => { void stop().then(() => process.exit(0)) }
+    process.once('SIGINT', finish)
+    process.once('SIGTERM', finish)
     await new Promise(() => {})
   }
   process.exit(0)
@@ -95,10 +104,13 @@ if (browser === null) {
 // A dedicated profile keeps the app window independent from the user's
 // browsing profile (and lets an already-running browser spawn a new process).
 const profileDir = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'research-app-profile')
-mkdirSync(profileDir, { recursive: true })
+try { mkdirSync(profileDir, { recursive: true }) } catch (error) {
+  await stop()
+  throw error
+}
 console.log(`opening ${url} as an app window (${browser})`)
 const window_ = spawn(browser, [
-  `--app=${url}`,
+  `--app=${launchUrl}`,
   `--user-data-dir=${profileDir}`,
   '--no-first-run',
   '--no-default-browser-check',
@@ -106,6 +118,11 @@ const window_ = spawn(browser, [
   '--window-size=1280,860',
 ], { stdio: 'ignore' })
 
+window_.once('error', async () => {
+  console.error('Could not open the selected browser')
+  await stop()
+  process.exit(1)
+})
 window_.once('exit', () => {
   void (async () => {
     if (child !== null) {
@@ -115,6 +132,5 @@ window_.once('exit', () => {
     process.exit(0)
   })()
 })
-process.on('SIGINT', () => {
-  window_.kill()
-})
+process.once('SIGINT', () => window_.kill())
+process.once('SIGTERM', () => window_.kill())

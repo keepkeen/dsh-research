@@ -7,6 +7,9 @@ import { fakeCtx, callTool, fakeAgent } from './fake-ctx.mjs'
 import * as latex from '../plugins/latex.js'
 import { parseLatexLog } from '../plugins/latex.js'
 
+// Keep the default suite offline: Tectonic may fetch an uncached bundle.
+const engine = process.env.DSH_RESEARCH_TEST_TEX ?? 'pdflatex'
+
 function boot(config) {
   const world = fakeCtx()
   latex.apply(world.ctx, config)
@@ -56,9 +59,9 @@ test('compiles a clean document and reports pages/words', async () => {
       '\\end{document}',
     ].join('\n'))
     const { tools } = boot()
-    const { value, text } = await callTool(tools, 'latex_compile', { file: 'main.tex' }, { agent: fakeAgent(dir) })
+    const { value, text } = await callTool(tools, 'latex_compile', { file: 'main.tex', engine }, { agent: fakeAgent(dir) })
     assert.equal(value.ok, true)
-    assert.equal(value.engine, 'tectonic')
+    assert.equal(value.engine, engine)
     assert.equal(value.pages, 1)
     assert.ok(value.words > 5, `expected words, got ${value.words}`)
     assert.equal(value.errors.length, 0)
@@ -79,11 +82,12 @@ test('reports errors with line numbers and undefined citations on a broken docum
       '\\end{document}',
     ].join('\n'))
     const { tools } = boot()
-    const { value, text } = await callTool(tools, 'latex_compile', { file: 'broken.tex' }, { agent: fakeAgent(dir) })
+    const { value, text } = await callTool(tools, 'latex_compile', { file: 'broken.tex', engine }, { agent: fakeAgent(dir) })
     assert.equal(value.ok, false)
     assert.ok(value.errors.length >= 1)
     assert.match(value.errors[0].message, /Undefined control sequence/)
     assert.equal(value.errors[0].line, 4)
+    assert.deepEqual(value.undefined_citations, ['ghostkey'])
     assert.match(text, /BUILD FAILED/)
   } finally {
     rmSync(dir, { recursive: true, force: true })

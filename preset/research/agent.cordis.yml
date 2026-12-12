@@ -12,19 +12,17 @@
 #   - bundled research skills (literature-review, experiment-protocol,
 #     repl-analysis) via customSkillDirs
 #
-# This file is a TEMPLATE: install.mjs replaces {{DSH_RESEARCH_ROOT}} with
-# the checkout's absolute path and writes the result to
-# $DSH_HOME/.agent-presets/research/. Editing the checkout updates NEW
-# sessions (running ones keep their generation). If the checkout moves,
-# re-run install.mjs.
+# install.mjs nests these rows in config.plugins of the web profile's
+# declarative dsh-agent-preset. The old .agent-presets tree is not loaded.
+# Re-run the installer after editing this template or moving the checkout.
 
 # ── identity ────────────────────────────────────────────────────────────────
 
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:
-    text: |-
-      You are a research agent powered by the {{model}} model, running on the DeepSeek Harness. Your working directory is {{cwd}}.
+    prefix: |-
+      You are a research agent powered by the {{model}} model, running on the DeepSeek Harness.
 
       You assist with the full research lifecycle: literature search and reading, experiment execution and tracking, data analysis and figures, and paper writing.
 
@@ -40,6 +38,12 @@
     maxBytes: 65536
 
 # ── shell ───────────────────────────────────────────────────────────────────
+
+- id: time-context
+  name: '@deepseek-ai/dsh-time-context'
+
+- id: tool-schedule
+  name: '@deepseek-ai/dsh-tool-schedule'
 
 - id: tool-bash
   name: '@deepseek-ai/dsh-tool-bash'
@@ -64,7 +68,15 @@
 
     - id: terminal-bash
       name: '@deepseek-ai/dsh-terminal-bash'
+      disabled: !!js process.platform === 'win32'
       config:
+        timeoutMs: 300000
+
+    - id: terminal-pwsh
+      name: '@deepseek-ai/dsh-terminal-bash'
+      disabled: !!js process.platform !== 'win32'
+      config:
+        shellDialect: pwsh
         timeoutMs: 300000
 
     - id: tool-terminal
@@ -74,6 +86,8 @@
 
 - id: tool-fs
   name: '@deepseek-ai/dsh-tool-fs'
+  config:
+    applyPatch: true
 
 - id: tool-fs-search
   name: '@deepseek-ai/dsh-tool-fs-search'
@@ -100,6 +114,9 @@
   name: '@deepseek-ai/dsh-tool-skill'
 
 # ── goals ───────────────────────────────────────────────────────────────────
+
+- id: command-goal
+  name: '@deepseek-ai/dsh-command-goal'
 
 - id: tool-goal
   name: '@deepseek-ai/dsh-tool-goal'
@@ -160,26 +177,25 @@
   config:
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'
-
-    - id: tool-subagent-list-agents
-      name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+      config:
+        interrupt: false
 
     - id: tool-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: spawn
         toolName: subagent
-        backgroundMode: continuable
+        modelSelection: true
+        modelDiscovery: true
 
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: fork
         toolName: subagent_fork
-        backgroundMode: continuable
 
-    - id: workflow-worker-thread
-      name: '@deepseek-ai/dsh-workflow-worker-thread'
+    - id: workflow-ptc
+      name: '@deepseek-ai/dsh-workflow-ptc'
       config:
         provider: spawn
 
@@ -202,8 +218,7 @@
   config:
     allowParallelInProgress: true
 
-# Web with FETCH ENABLED: literature work retrieves pages and PDFs, not only
-# search snippets (the shipped presets keep fetch off).
+# Literature work retrieves pages and PDFs, not only search snippets.
 - id: tool-web
   name: '@deepseek-ai/dsh-tool-web'
   config:
@@ -234,6 +249,7 @@
   name: {{DSH_RESEARCH_ROOT}}/plugins/citation-guard.js
   config:
     enforce: true
+    mode: {{CITATION_MODE}}
 
 - id: research-latex
   name: {{DSH_RESEARCH_ROOT}}/plugins/latex.js
@@ -254,6 +270,7 @@
 # standing mount starts ONE server for every research session; the store
 # lives in the harness home, not the workspace, so memory spans projects.
 - id: research-memory
+  disabled: {{MEMORY_DISABLED}}
   name: '@deepseek-ai/dsh-mcp-client'
   config:
     serverName: memory
@@ -261,7 +278,7 @@
     command: npx
     args: ['-y', '@modelcontextprotocol/server-memory@2026.7.4']
     env:
-      MEMORY_FILE_PATH: !!js (process.env.DSH_HOME ?? `${process.env.HOME}/.dsh`) + '/storages/research-memory.jsonl'
+      MEMORY_FILE_PATH: !!js dshHomePath('storages', 'research-memory.jsonl')
 
 # ── Zotero (template, disabled) ─────────────────────────────────────────────
 

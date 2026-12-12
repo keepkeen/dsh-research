@@ -1,234 +1,271 @@
 /**
- * dsh-research citation guard: an anti-fabrication gate for citations.
- *
- * Two coupled pieces:
- *  - `verify_citations` tool — checks arXiv ids against the arXiv API and
- *    DOIs against OpenAlex, reports verified / missing / unverifiable, and
- *    remembers every ATTEMPTED id in a process-wide cache (identifier
- *    existence is a global fact, not session state).
- *  - a `tools/pre-execute` waterfall listener — when the model writes or
- *    edits a document file (.md/.tex/.bib/...), any citation id in the new
- *    content that was never run through `verify_citations` denies the call
- *    with instructions to verify first. Attempted-but-unresolvable ids pass:
- *    the rule is "you must have checked", not "the network must agree".
- *
- * Registered from the research preset's scope, the listener only sees that
- * preset's sessions (scope-filtered dispatch).
- *
- * Config:
- *   enforce       gate document writes (default true; the tool and prompt
- *                 section register regardless)
- *   extensions    file extensions treated as documents
- *                 (default .md .tex .bib .rst .txt)
- *   timeoutMs     per-request network budget for verification (default 30000)
+ * Citation discipline for DSH document tools. This checks identifier existence,
+ * not the claim, bibliography metadata, or files written via other channels.
  */
-
 import { extname } from 'node:path'
 import { textBlock, requireArgs, mapLimit } from './lib/util.js'
-import { extractCitationIds, getArxivByIds, getOpenAlexByDoi, stripArxivVersion, citationKey } from './lib/sources.js'
+import {
+  extractCitationIds, getArxivByIds, getOpenAlexByDoi, citationKey, stripArxivVersion,
+  looksLikeArxiv, looksLikeDoi, bareArxiv, bareDoi,
+} from './lib/sources.js'
+import { pendingDocumentWrites } from './lib/document-writes.js'
 
 export const name = 'dsh-research-citation-guard'
 export const inject = ['tools', 'systemPrompt']
 
-/** Process-wide verification memory: citationKey → { status, title? }. */
-const attempted = new Map()
+const DEFAULT_EXTENSIONS = ['.md', '.tex', '.bib', '.rst', '.txt', '.mdx', '.qmd', '.typ']
+const LIMIT = 100
+const MEMORY_LIMIT = 4096
 
-/** Exposed for tests: reset the process-wide verification memory. */
-export function resetVerificationCache() {
-  attempted.clear()
+function collect(text, refs) {
+  const { arxiv, dois } = extractCitationIds(text)
+  for (const id of arxiv) refs.set(citationKey('arxiv', id), { kind: 'arxiv', id })
+  for (const id of dois) refs.set(citationKey('doi', id), { kind: 'doi', id })
 }
 
-const DEFAULT_EXTENSIONS = ['.md', '.tex', '.bib', '.rst', '.txt']
-
-/** The document content one guarded tool call is about to write, or null. */
-function pendingDocumentWrite(toolName, args, extensions) {
-  if (typeof args !== 'object' || args === null) return null
-  const record = /** @type {Record<string, unknown>} */ (args)
-  let path
-  let content
-  if (toolName === 'write' && typeof record.file_path === 'string') {
-    path = record.file_path
-    content = typeof record.content === 'string' ? record.content : ''
-  } else if (toolName === 'edit' && typeof record.file_path === 'string') {
-    path = record.file_path
-    content = typeof record.new_string === 'string' ? record.new_string : ''
-  } else if (toolName === 'str_replace_editor' && typeof record.path === 'string') {
-    path = record.path
-    content = [record.file_text, record.new_str].filter(part => typeof part === 'string').join('\n')
-  } else {
-    return null
+function parseInput(args) {
+  const input = requireArgs(args ?? {}, [], 'verify_citations')
+  const refs = new Map()
+  if (input.text !== undefined) {
+    if (typeof input.text !== 'string') throw new Error('verify_citations: "text" must be a string')
+    collect(input.text, refs)
   }
-  if (!extensions.includes(extname(path).toLowerCase())) return null
-  return { path, content }
+  if (input.ids !== undefined) {
+    if (!Array.isArray(input.ids) || input.ids.some(id => typeof id !== 'string' || !id.trim())) {
+      throw new Error('verify_citations: "ids" must be an array of nonempty strings')
+    }
+    for (const raw of input.ids) {
+      const kind = looksLikeArxiv(raw) ? 'arxiv' : looksLikeDoi(raw) ? 'doi' : 'invalid'
+      const id = kind === 'arxiv' ? bareArxiv(raw) : kind === 'doi' ? bareDoi(raw) : raw.trim()
+      refs.set(citationKey(kind, id), { kind, id })
+    }
+  }
+  if (refs.size > LIMIT) throw new Error('verify_citations: at most 100 ids per call')
+  return [...refs.values()]
 }
 
-/** Citation ids in `text` that were never run through verify_citations. */
-export function unattemptedIds(text) {
-  const ids = extractCitationIds(text)
-  const missing = []
-  for (const id of ids.arxiv) {
-    if (!attempted.has(citationKey('arxiv', id))) missing.push(`arXiv:${stripArxivVersion(id)}`)
-  }
-  for (const doi of ids.dois) {
-    if (!attempted.has(citationKey('doi', doi))) missing.push(doi)
-  }
-  return missing
+function unavailable(ref, error) {
+  // Don't pass arbitrary remote error bodies to the model as instructions.
+  const note = error?.status ? 'HTTP ' + error.status : 'request failed or response incomplete/mismatched'
+  return { ...ref, status: 'unverifiable', note }
 }
 
-const SECTION_TEXT = [
-  'Citation discipline: never invent references. Every paper you cite must carry its arXiv id or DOI, obtained',
-  'from paper_search/paper_get — not from memory. Before writing citations into a document, run',
-  '`verify_citations` on the ids; writes containing unchecked ids are rejected. Do not cite an id the check',
-  'reported missing — find the correct one or drop the claim. When a statement has no source, say so explicitly',
-  'instead of citing something plausible.',
-].join(' ')
+async function checkArxiv(refs, options) {
+  if (!refs.length) return []
+  try {
+    const records = await getArxivByIds(refs.map(ref => ref.id), options)
+    return refs.map(ref => {
+      const wanted = ref.id.toLowerCase()
+      const record = records.find(item => [item.id.toLowerCase(), item.arxivId.toLowerCase()].includes(wanted))
+      if (record) return { ...ref, status: 'verified', title: record.title }
+      if (records.some(item => item.arxivId.toLowerCase() === stripArxivVersion(wanted))) {
+        return { ...ref, status: 'unverifiable', note: 'arXiv returned a different revision' }
+      }
+      return { ...ref, status: 'missing', note: 'not found in the arXiv response' }
+    })
+  } catch (error) {
+    return refs.map(ref => unavailable(ref, error))
+  }
+}
+
+async function checkDoi(ref, options) {
+  if (options.signal.aborted) return unavailable(ref)
+  try {
+    const record = await getOpenAlexByDoi(ref.id, options)
+    if (!record) return { ...ref, status: 'missing', note: 'not indexed by OpenAlex (404); check the publisher' }
+    return { ...ref, status: 'verified', title: record.title }
+  } catch (error) {
+    return unavailable(ref, error)
+  }
+}
+
+function label(ref) {
+  return (ref.kind === 'arxiv' ? 'arXiv:' : '') + ref.id
+}
+
+function render(_args, value) {
+  if (!value.checked) return textBlock('No recognized identifiers. This is not evidence for any claim.')
+  const lines = value.results.map(ref => {
+    const mark = ref.status === 'verified' ? 'ID FOUND' : ref.status.toUpperCase()
+    return mark + ' ' + label(ref) + (ref.title ? ' — ' + ref.title : '') + (ref.note ? ' (' + ref.note + ')' : '')
+  })
+  return textBlock(value.verified + '/' + value.checked + ' identifiers found. '
+    + 'Existence only: check titles and read the paper for claim support. Do not cite unresolved IDs as evidence.\n\n'
+    + lines.join('\n'))
+}
+
+const idList = { type: 'array', items: { type: 'string' } }
+const schema = {
+  type: 'object',
+  properties: {
+    scope: { type: 'string', enum: ['identifier-existence'] },
+    checked: { type: 'integer' },
+    verified: { type: 'integer' },
+    missing: idList, unverifiable: idList, invalid: idList,
+    results: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          kind: { type: 'string', enum: ['arxiv', 'doi', 'invalid'] },
+          status: { type: 'string', enum: ['verified', 'missing', 'unverifiable', 'invalid'] },
+          title: { type: 'string' },
+          note: { type: 'string' },
+        },
+        required: ['id', 'kind', 'status'],
+      },
+    },
+  },
+  required: ['scope', 'checked', 'verified', 'missing', 'unverifiable', 'invalid', 'results'],
+}
+
+async function verify(refs, memory, options) {
+  options.signal.throwIfAborted()
+  // Invalidate old positives during a refresh. If requests overlap, only the
+  // newest request may publish its result. A failed retry cannot turn a
+  // known negative into a draft exception.
+  const pending = new Map()
+  for (const ref of refs) {
+    if (ref.kind === 'invalid') continue
+    const key = citationKey(ref.kind, ref.id)
+    const start = { status: memory.get(key)?.status === 'missing' ? 'missing' : 'unchecked' }
+    pending.set(key, start)
+    memory.delete(key)
+    memory.set(key, start)
+    if (memory.size > MEMORY_LIMIT) memory.delete(memory.keys().next().value)
+  }
+  const [arxiv, dois] = await Promise.all([
+    checkArxiv(refs.filter(ref => ref.kind === 'arxiv'), options),
+    mapLimit(refs.filter(ref => ref.kind === 'doi'), 4, ref => checkDoi(ref, options)),
+  ])
+  options.signal.throwIfAborted()
+  const invalid = refs.filter(ref => ref.kind === 'invalid').map(ref => ({
+    ...ref, status: 'invalid', note: 'not a recognized arXiv id or DOI; not sent to a provider',
+  }))
+  const results = [...arxiv, ...dois, ...invalid]
+  for (const ref of results) {
+    if (ref.kind === 'invalid') continue
+    const key = citationKey(ref.kind, ref.id)
+    const start = pending.get(key)
+    if (memory.get(key) !== start) continue
+    if (start.status === 'missing' && ref.status === 'unverifiable') {
+      ref.note += '; previous source miss still blocks this ID'
+      continue
+    }
+    memory.set(key, { status: ref.status })
+  }
+  const ids = status => results.filter(ref => ref.status === status).map(ref => ref.id)
+  return {
+    scope: 'identifier-existence', checked: results.length, verified: ids('verified').length,
+    missing: ids('missing'), unverifiable: ids('unverifiable'), invalid: ids('invalid'), results,
+  }
+}
+
+function inspect(exec, extensions, memory) {
+  const refs = new Map()
+  for (const { path, content } of pendingDocumentWrites(exec.name, exec.arguments)) {
+    if (extensions.has(extname(path).toLowerCase())) collect(content, refs)
+  }
+  const failures = { unchecked: [], missing: [], unverifiable: [] }
+  for (const [key, ref] of refs) {
+    const status = memory.get(key)?.status ?? 'unchecked'
+    if (status !== 'verified') failures[status].push(label(ref))
+  }
+  return failures
+}
+
+function list(ids) {
+  const shown = ids.slice(0, 10).join(', ')
+  return ids.length > 10 ? shown + ' (and ' + (ids.length - 10) + ' more)' : shown
+}
 
 /**
  * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{ enforce?: boolean, extensions?: string[], timeoutMs?: number }} [config]
+ * @param {{ enforce?: boolean, mode?: 'strict' | 'draft', extensions?: string[], timeoutMs?: number }} [config]
  */
 export function apply(ctx, config = {}) {
+  const mode = config.mode ?? 'strict'
+  if (!['strict', 'draft'].includes(mode)) throw new Error('citation-guard: mode must be strict or draft')
   const enforce = config.enforce ?? true
-  const extensions = (config.extensions ?? DEFAULT_EXTENSIONS).map(ext => ext.toLowerCase())
+  if (typeof enforce !== 'boolean') throw new Error('citation-guard: enforce must be boolean')
+  const configured = config.extensions ?? DEFAULT_EXTENSIONS
+  if (!Array.isArray(configured) || !configured.length
+      || configured.some(ext => typeof ext !== 'string' || !/^\.[a-z0-9]+$/i.test(ext))) {
+    throw new Error('citation-guard: extensions must be nonempty, e.g. [".md", ".tex"]')
+  }
+  const extensions = new Set(configured.map(ext => ext.toLowerCase()))
   const timeoutMs = config.timeoutMs ?? 30_000
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error('citation-guard: invalid timeoutMs')
+  }
 
-  ctx.systemPrompt.section({ name: 'research:citations', order: 122, text: SECTION_TEXT })
+  // New agent, new evidence. Never share authorization across users, child
+  // agents, or preset generations. Headless callers may omit an agent.
+  const byAgent = new WeakMap()
+  const anonymous = new Map()
+  function memoryFor(exec) {
+    if (!exec.agent) return anonymous
+    if (!byAgent.has(exec.agent)) byAgent.set(exec.agent, new Map())
+    return byAgent.get(exec.agent)
+  }
 
+  const policy = !enforce ? 'Advisory only: no write gate is installed.'
+    : mode === 'strict' ? 'Strict: every detected identifier in a document mutation must be verified.'
+      : 'Draft: only unverifiable IDs may pass with a warning after a check. Never submit those drafts.'
+  ctx.systemPrompt.section({
+    name: 'research:citations', order: 122,
+    text: 'Use paper_search/paper_get and verify_citations before writing citations. '
+      + 'Do not cite missing IDs. Read the original work before attributing a claim; identifiers prove existence only. '
+      + 'You may discuss failures and read documents without citing failed IDs as evidence. ' + policy,
+  })
   ctx.tools.register({
     name: 'verify_citations',
-    description: 'Verify that citation identifiers really exist: arXiv ids are checked against the arXiv API, DOIs '
-      + 'against OpenAlex. Pass ids directly and/or free text (Markdown/LaTeX/BibTeX) to scan. Returns '
-      + 'verified/missing/unverifiable per id with the resolved title. Run this before writing citations into a '
-      + 'document — document writes containing unchecked ids are rejected.',
+    description: 'Check up to 100 arXiv ids (exact revision when specified) or DOIs against arXiv/OpenAlex. '
+      + 'Missing means absent at the queried source, not proof of fabrication. Retry unverifiable results. '
+      + 'Check titles and full text separately. ' + policy,
     parameters: {
       type: 'object',
       properties: {
         ids: { type: 'array', items: { type: 'string' }, description: 'arXiv ids and/or DOIs.' },
-        text: { type: 'string', description: 'Text to scan for arXiv ids and DOIs (all found ids are verified).' },
+        text: { type: 'string', description: 'Locally scan Markdown, LaTeX or BibTeX; only recognized IDs are queried.' },
       },
     },
-    output: {
-      schema: {
-        type: 'object',
-        properties: {
-          checked: { type: 'integer' },
-          verified: { type: 'integer' },
-          missing: { type: 'array', items: { type: 'string' } },
-          unverifiable: { type: 'array', items: { type: 'string' } },
-          results: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                id: { type: 'string' },
-                kind: { type: 'string', enum: ['arxiv', 'doi'] },
-                status: { type: 'string', enum: ['verified', 'missing', 'unverifiable'] },
-                title: { type: 'string' },
-                note: { type: 'string' },
-              },
-              required: ['id', 'kind', 'status'],
-            },
-          },
-        },
-        required: ['checked', 'verified', 'missing', 'unverifiable', 'results'],
-      },
-      render: (_args, value) => {
-        if (value.checked === 0) return textBlock('No citation identifiers found to verify.')
-        const lines = value.results.map((result) => {
-          const mark = result.status === 'verified' ? 'OK ' : (result.status === 'missing' ? 'MISSING ' : 'UNVERIFIABLE ')
-          return `${mark}${result.kind === 'arxiv' ? 'arXiv:' : ''}${result.id}${result.title === undefined ? '' : ` — ${result.title}`}${result.note === undefined ? '' : ` (${result.note})`}`
-        })
-        const summary = `${value.verified}/${value.checked} verified`
-          + (value.missing.length > 0 ? `; MISSING (do not cite): ${value.missing.join(', ')}` : '')
-          + (value.unverifiable.length > 0 ? `; unverifiable now (network): ${value.unverifiable.join(', ')}` : '')
-        return textBlock(`${summary}\n\n${lines.join('\n')}`)
-      },
-    },
-    isConcurrencySafe: () => true,
-    async execute(args, exec) {
-      const input = requireArgs(args ?? {}, [], 'verify_citations')
-      const arxivIds = new Map()
-      const dois = new Map()
-      const fromText = typeof input.text === 'string' ? extractCitationIds(input.text) : { arxiv: [], dois: [] }
-      for (const id of fromText.arxiv) arxivIds.set(citationKey('arxiv', id), stripArxivVersion(id))
-      for (const doi of fromText.dois) dois.set(citationKey('doi', doi), doi)
-      if (input.ids !== undefined) {
-        if (!Array.isArray(input.ids)) throw new Error('verify_citations: "ids" must be an array of strings')
-        for (const rawId of input.ids) {
-          const id = String(rawId).trim().replace(/^arxiv:/i, '').replace(/^https?:\/\/arxiv\.org\/(?:abs|pdf)\//i, '')
-          const bareDoi = id.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-          if (/^\d{4}\.\d{4,5}(v\d+)?$/.test(id) || /^[a-z-]+(\.[A-Z]{2})?\/\d{7}(v\d+)?$/.test(id)) {
-            arxivIds.set(citationKey('arxiv', id), stripArxivVersion(id))
-          } else if (/^10\.\d{4,9}\//.test(bareDoi)) {
-            dois.set(citationKey('doi', bareDoi), bareDoi)
-          } else {
-            dois.set(citationKey('doi', id), id) // let verification report it missing
-          }
-        }
-      }
-      if (arxivIds.size + dois.size > 100) throw new Error('verify_citations: at most 100 ids per call')
+    output: { schema, render },
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => verify(parseInput(args), memoryFor(exec), { signal: exec.signal, timeoutMs }),
+  })
+  if (!enforce) return
 
-      const results = []
-      const options = { signal: exec.signal, timeoutMs }
-
-      if (arxivIds.size > 0) {
-        try {
-          const found = await getArxivByIds([...arxivIds.values()], options)
-          const byId = new Map(found.map(record => [record.arxivId.toLowerCase(), record]))
-          for (const [key, id] of arxivIds) {
-            const record = byId.get(id.toLowerCase())
-            const status = record === undefined ? 'missing' : 'verified'
-            attempted.set(key, { status, ...record === undefined ? {} : { title: record.title } })
-            results.push({ id, kind: 'arxiv', status, ...record === undefined ? {} : { title: record.title } })
-          }
-        } catch (error) {
-          const note = error instanceof Error ? error.message : String(error)
-          for (const [key, id] of arxivIds) {
-            attempted.set(key, { status: 'unverifiable' })
-            results.push({ id, kind: 'arxiv', status: 'unverifiable', note })
-          }
-        }
-      }
-
-      const doiResults = await mapLimit([...dois], 4, async ([key, doi]) => {
-        if (!/^10\.\d{4,9}\//.test(doi)) {
-          attempted.set(key, { status: 'missing' })
-          return { id: doi, kind: 'doi', status: 'missing', note: 'not a valid arXiv id or DOI' }
-        }
-        try {
-          const record = await getOpenAlexByDoi(doi, options)
-          const status = record === null ? 'missing' : 'verified'
-          attempted.set(key, { status, ...record === null ? {} : { title: record.title } })
-          return { id: doi, kind: 'doi', status, ...record === null ? {} : { title: record.title } }
-        } catch (error) {
-          attempted.set(key, { status: 'unverifiable' })
-          return { id: doi, kind: 'doi', status: 'unverifiable', note: error instanceof Error ? error.message : String(error) }
-        }
-      })
-      results.push(...doiResults)
-
-      return {
-        checked: results.length,
-        verified: results.filter(result => result.status === 'verified').length,
-        missing: results.filter(result => result.status === 'missing').map(result => result.id),
-        unverifiable: results.filter(result => result.status === 'unverifiable').map(result => result.id),
-        results,
-      }
-    },
+  const warnings = new WeakMap()
+  // DSH runs monotonic guards AFTER extensible approval waterfalls. Other
+  // listeners cannot convert a citation failure into permission.
+  ctx.tools.guard(exec => {
+    const { unchecked, missing, unverifiable } = inspect(exec, extensions, memoryFor(exec))
+    const reasons = []
+    if (unchecked.length) reasons.push('UNCHECKED: ' + list(unchecked) + '. Run verify_citations first.')
+    if (missing.length) reasons.push('MISSING: ' + list(missing) + '. Correct or remove; recheck the corrected ID.')
+    if (unverifiable.length && mode === 'strict') {
+      reasons.push('UNVERIFIABLE: ' + list(unverifiable) + '. Retry verify_citations or remove these citations.')
+    }
+    if (reasons.length) return 'Document write denied. ' + reasons.join(' ')
+    if (unverifiable.length) {
+      warnings.set(exec.arguments, 'DRAFT ONLY — UNVERIFIABLE: ' + list(unverifiable)
+        + '. Recheck before citing or submitting; do not treat this write as verification.')
+    }
+    return undefined
   })
 
-  if (enforce) {
-    ctx.on('tools/pre-execute', async (exec, next) => {
-      const pending = pendingDocumentWrite(exec.name, exec.arguments, extensions)
-      if (pending === null) return next()
-      const unchecked = unattemptedIds(pending.content)
-      if (unchecked.length === 0) return next()
-      return {
-        kind: 'deny',
-        reason: `this write adds citation ids that were never verified: ${unchecked.join(', ')}. `
-          + `Call verify_citations({"ids": [${unchecked.map(id => JSON.stringify(id.replace(/^arXiv:/, ''))).join(', ')}]}) first, `
-          + 'fix or drop any MISSING id, then retry the write.',
-      }
+  if (mode === 'draft') {
+    ctx.on('tools/post-execute', async (exec, result, next) => {
+      const warning = warnings.get(exec.arguments)
+      warnings.delete(exec.arguments)
+      const decision = await next()
+      if (!warning || result.isError || decision.kind !== 'accept') return decision
+      ctx.logger?.warn?.(warning)
+      // Never replace another plugin's canonical value or approval decision.
+      if ('value' in decision) return decision
+      return { ...decision, content: [...(decision.content ?? result.content), ...textBlock(warning)] }
     })
   }
 }

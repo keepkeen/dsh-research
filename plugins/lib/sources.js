@@ -13,6 +13,11 @@ import { httpText, httpJson, decodeXmlEntities, collapseWhitespace, truncate } f
 const ARXIV_API = 'https://export.arxiv.org/api/query'
 const OPENALEX_API = 'https://api.openalex.org'
 const S2_API = 'https://api.semanticscholar.org/graph/v1'
+// Keep DOI path separators but never reinterpret '?' or '#' as a URL suffix.
+function doiPath(doi) {
+  return encodeURIComponent(doi).replaceAll('%2F', '/')
+}
+
 const S2_FIELDS = 'title,abstract,year,venue,citationCount,externalIds,authors,url,openAccessPdf'
 
 /** Strip an arXiv version suffix: `2401.12345v3` → `2401.12345`. */
@@ -20,40 +25,54 @@ export function stripArxivVersion(id) {
   return id.replace(/v\d+$/i, '')
 }
 
-/** Lowercased, version-stripped key for citation caches. */
+/** A check for the current work does not prove that a specific revision exists. */
 export function citationKey(kind, id) {
-  return `${kind}:${kind === 'arxiv' ? stripArxivVersion(id).toLowerCase() : id.toLowerCase()}`
+  return kind + ':' + id.toLowerCase()
+}
+
+const ARXIV_ID = /(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})(?:v\d+)?/i
+const ARXIV_EXACT = new RegExp('^' + ARXIV_ID.source + '$', 'i')
+const ARXIV_TEXT = new RegExp(
+  String.raw`(?:\barxiv\.org\/(?:abs|pdf|html)\/|\barxiv\s*[:：]?\s*|\beprint\s*=\s*[{"']\s*)`
+  + '(' + ARXIV_ID.source + ')(?![a-z0-9])', 'gi',
+)
+
+/** Shared by paper tools and the gate, including DOI: and arXiv PDF links. */
+export function bareArxiv(id) {
+  const trimmed = id.trim().replace(/^arxiv\s*[:：]\s*/i, '')
+  const link = trimmed.match(/^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf|html)\/([^?#]+)(?:[?#].*)?$/i)
+  return link ? link[1].replace(/\.pdf$/i, '') : trimmed
+}
+
+export function looksLikeArxiv(id) {
+  return ARXIV_EXACT.test(bareArxiv(id))
+}
+
+export function bareDoi(id) {
+  return id.trim().replace(/^doi\s*[:：]\s*/i, '').replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
+}
+
+export function looksLikeDoi(id) {
+  return /^10\.\d{4,9}\/[^\s"'<>{}\\]+$/.test(bareDoi(id))
 }
 
 /**
- * Extract citation identifiers from free text (prose, Markdown, LaTeX, or
- * BibTeX). arXiv ids are recognized only with explicit arXiv context —
- * `arXiv:2401.12345`, an arxiv.org URL, or a BibTeX `eprint` field — so bare
- * number pairs in ordinary text never count as citations.
- * @param {string} text
- * @returns {{ arxiv: string[], dois: string[] }} deduplicated ids in appearance order.
+ * Contextual arXiv ids, and DOI identifiers in prose or bibliography fields.
+ * Strip prose punctuation and unpaired closing parentheses, not the balanced
+ * parentheses in e.g. 10.1016/S0140-6736(20)30183-5.
  */
 export function extractCitationIds(text) {
   const arxiv = new Map()
   const dois = new Map()
-  const arxivPatterns = [
-    /arxiv[:\s]*(\d{4}\.\d{4,5})(v\d+)?/gi,
-    /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(v\d+)?/gi,
-    /eprint\s*=\s*[{"']\s*(\d{4}\.\d{4,5})(v\d+)?/gi,
-    /arxiv[:\s]*([a-z-]+(?:\.[A-Z]{2})?\/\d{7})/gi,
-    /arxiv\.org\/(?:abs|pdf)\/([a-z-]+(?:\.[A-Z]{2})?\/\d{7})/gi,
-  ]
-  for (const pattern of arxivPatterns) {
-    for (const match of text.matchAll(pattern)) {
-      const id = match[1] + (match[2] ?? '')
-      const key = stripArxivVersion(id).toLowerCase()
-      if (!arxiv.has(key)) arxiv.set(key, id)
-    }
+  for (const [, id] of text.matchAll(ARXIV_TEXT)) {
+    const key = id.toLowerCase()
+    if (!arxiv.has(key)) arxiv.set(key, id)
   }
-  for (const match of text.matchAll(/\b10\.\d{4,9}\/[^\s"'<>{}\\,;()\[\]]+/g)) {
-    const doi = match[0].replace(/[.,;:!?]+$/, '')
-    const key = doi.toLowerCase()
-    if (!dois.has(key)) dois.set(key, doi)
+  for (const match of text.matchAll(/(?<![A-Za-z0-9])10\.\d{4,9}\/[^\s"'<>{}\\,;\[\]\x60，。、；：！？（）]+/g)) {
+    let doi = match[0].replace(/[.,;:!?]+$/, '')
+    let excess = doi.split(')').length - doi.split('(').length
+    while (excess-- > 0 && doi.endsWith(')')) doi = doi.slice(0, -1)
+    if (looksLikeDoi(doi) && !dois.has(doi.toLowerCase())) dois.set(doi.toLowerCase(), doi)
   }
   return { arxiv: [...arxiv.values()], dois: [...dois.values()] }
 }
@@ -76,9 +95,9 @@ function parseArxivEntry(block) {
   }
   const title = field('title')
   const idUrl = field('id') ?? ''
-  const idMatch = idUrl.match(/(?:abs|pdf)\/([^\s<]+?)(?:\.pdf)?$/)
+  const idMatch = idUrl.match(/^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf)\/([^\s<]+?)(?:\.pdf)?$/i)
   if (title === null || idMatch === undefined || idMatch === null) return null
-  if (title === 'Error') return null
+  if (title === '' || title === 'Error' || !ARXIV_EXACT.test(idMatch[1])) return null
   const versioned = idMatch[1]
   const arxivId = stripArxivVersion(versioned)
   const authors = [...block.matchAll(/<name>([\s\S]*?)<\/name>/g)]
@@ -105,11 +124,21 @@ function parseArxivEntry(block) {
 }
 
 /** Parse every entry of one arXiv Atom feed. */
-function parseArxivFeed(xml) {
+function parseArxivFeed(xml, exact = false) {
   const records = []
-  for (const match of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+  for (const match of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/g)) {
     const record = parseArxivEntry(match[1])
     if (record !== null) records.push(record)
+  }
+  if (exact) {
+    // Upstream errors can arrive as HTTP 200 (HTML, Atom error entry, or
+    // truncated feed). Only a complete query response supplies negatives.
+    const total = xml.match(/<(?:\w+:)?totalResults\b[^>]*>\s*(\d+)\s*<\//)
+    const entries = xml.match(/<entry\b/g)?.length ?? 0
+    if (!/<feed\b[^>]*>[\s\S]*<\/feed>\s*$/.test(xml) || entries !== records.length
+        || (total ? Number(total[1]) !== entries : entries === 0)) {
+      throw new Error('arXiv returned an incomplete or invalid Atom response; retry later')
+    }
   }
   return records
 }
@@ -144,7 +173,12 @@ export async function getArxivByIds(ids, options = {}) {
   if (ids.length === 0) return []
   const params = new URLSearchParams({ id_list: ids.join(','), max_results: String(ids.length) })
   const { text } = await httpText(`${ARXIV_API}?${params}`, options)
-  return parseArxivFeed(text)
+  const records = parseArxivFeed(text, true)
+  const requested = new Set(ids.map(id => id.toLowerCase()))
+  if (records.some(record => !requested.has(record.id.toLowerCase()) && !requested.has(record.arxivId.toLowerCase()))) {
+    throw new Error('arXiv did not return the requested identifier or revision')
+  }
+  return records
 }
 
 /** Rebuild an abstract from OpenAlex's inverted index, or null. */
@@ -160,7 +194,7 @@ function openAlexAbstract(inverted) {
 
 /** Map one OpenAlex work onto a PaperRecord. */
 function fromOpenAlexWork(work) {
-  const doi = typeof work.doi === 'string' ? work.doi.replace(/^https:\/\/doi\.org\//, '') : null
+  const doi = typeof work.doi === 'string' ? bareDoi(work.doi) : null
   const locations = Array.isArray(work.locations) ? work.locations : []
   let arxivId = null
   let pdfUrl = typeof work.best_oa_location?.pdf_url === 'string' ? work.best_oa_location.pdf_url : null
@@ -215,12 +249,16 @@ export async function getOpenAlexByDoi(doi, options = {}) {
   const suffix = mailto === undefined ? '' : `?mailto=${encodeURIComponent(mailto)}`
   try {
     const body = await httpJson(
-      `${OPENALEX_API}/works/https://doi.org/${encodeURI(doi)}${suffix}`,
+      `${OPENALEX_API}/works/https://doi.org/${doiPath(doi)}${suffix}`,
       { signal, timeoutMs },
     )
-    return fromOpenAlexWork(body)
+    const record = fromOpenAlexWork(body)
+    if (record.doi?.toLowerCase() !== doi.toLowerCase()) {
+      throw new Error('OpenAlex did not return the requested DOI; retry or inspect the source')
+    }
+    return record
   } catch (error) {
-    if (error instanceof Error && /HTTP 404/.test(error.message)) return null
+    if (error?.status === 404) return null
     throw error
   }
 }
@@ -239,9 +277,9 @@ export async function getOpenAlexWorkRaw(ref, options = {}) {
   if (doi === undefined) throw new Error('getOpenAlexWorkRaw: an arXiv id or DOI is required')
   const suffix = mailto === undefined ? '' : `?mailto=${encodeURIComponent(mailto)}`
   try {
-    return await httpJson(`${OPENALEX_API}/works/https://doi.org/${encodeURI(doi)}${suffix}`, { signal, timeoutMs })
+    return await httpJson(`${OPENALEX_API}/works/https://doi.org/${doiPath(doi)}${suffix}`, { signal, timeoutMs })
   } catch (error) {
-    if (error instanceof Error && /HTTP 404/.test(error.message)) return null
+    if (error?.status === 404) return null
     throw error
   }
 }
@@ -404,7 +442,7 @@ export function bibtexFromArxivRecord(record) {
  */
 export async function bibtexFromDoi(doi, options = {}) {
   const attempts = [
-    () => httpText(`https://doi.org/${encodeURI(doi)}`, {
+    () => httpText(`https://doi.org/${doiPath(doi)}`, {
       ...options,
       headers: { accept: 'application/x-bibtex; charset=utf-8' },
     }),

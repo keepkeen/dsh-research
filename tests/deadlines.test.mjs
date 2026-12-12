@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { fakeCtx, callTool } from './fake-ctx.mjs'
 import * as deadlines from '../plugins/deadlines.js'
@@ -38,6 +38,13 @@ const FIXTURE_YAML = `# comment line
       date: December 2020
       place: Virtual
 `
+
+beforeEach(t => {
+  if (process.env.DSH_RESEARCH_LIVE !== '1') {
+    t.mock.method(globalThis, 'fetch', async url => url.endsWith('/AI/nips.yml')
+      ? new Response(FIXTURE_YAML) : new Response('', { status: 404 }))
+  }
+})
 
 test('parseSimpleYaml handles the ccfddl document shape', () => {
   const parsed = parseSimpleYaml(FIXTURE_YAML)

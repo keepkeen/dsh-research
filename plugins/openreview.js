@@ -82,14 +82,11 @@ function discussionRow(note) {
   }
 }
 
-/** One generation's search call; failures resolve to an empty list so the other generation still answers. */
+// An unavailable index is not evidence of an empty search.
 async function searchOne(base, params, options) {
-  try {
-    const body = await httpJson(`${base}/notes/search?${params}`, options)
-    return Array.isArray(body.notes) ? body.notes : []
-  } catch {
-    return []
-  }
+  const body = await httpJson(`${base}/notes/search?${params}`, options)
+  if (!Array.isArray(body?.notes)) throw new Error('Unexpected OpenReview response')
+  return body.notes
 }
 
 /**
@@ -121,6 +118,7 @@ export function apply(ctx, config = {}) {
         properties: {
           scope: { type: 'string', enum: ['papers', 'discussions'] },
           query: { type: 'string' },
+          unavailable: { type: 'array', items: { type: 'string' } },
           count: { type: 'integer' },
           results: {
             type: 'array',
@@ -141,10 +139,12 @@ export function apply(ctx, config = {}) {
             },
           },
         },
-        required: ['scope', 'query', 'count', 'results'],
+        required: ['scope', 'query', 'count', 'results', 'unavailable'],
       },
       render: (_args, value) => {
-        if (value.count === 0) return textBlock(`No OpenReview ${value.scope} match "${value.query}".`)
+        const warning = value.unavailable?.length
+          ? 'Partial results: OpenReview ' + value.unavailable.join(', ') + ' unavailable. Retry before concluding no match.\n' : ''
+        if (value.count === 0) return textBlock(warning + `No OpenReview ${value.scope} match "${value.query}".`)
         const rows = value.results.map((row, index) => {
           if (value.scope === 'papers') {
             const authors = row.authors === undefined ? '' : ` — ${row.authors.slice(0, 4).join(', ')}${row.authors.length > 4 ? ' et al.' : ''}`
@@ -153,7 +153,7 @@ export function apply(ctx, config = {}) {
           return `[${index + 1}] ${row.kind}${row.rating === undefined ? '' : ` · rating: ${row.rating}`} · ${row.venue}\n    ${row.url}`
             + `${row.excerpt === undefined ? '' : `\n    ${row.excerpt}`}`
         })
-        return textBlock(`${value.count} OpenReview ${value.scope} for "${value.query}"\n\n${rows.join('\n\n')}`)
+        return textBlock(warning + `${value.count} OpenReview ${value.scope} for "${value.query}"\n\n${rows.join('\n\n')}`)
       },
     },
     isConcurrencySafe: () => true,
@@ -171,10 +171,15 @@ export function apply(ctx, config = {}) {
       const source = scope === 'papers' ? 'forum' : 'reply'
       const paramsV1 = new URLSearchParams({ term: query, limit: String(limit), content: 'all', group: 'all', source })
       const paramsV2 = new URLSearchParams({ term: query, limit: String(limit), source })
-      const [v2Notes, v1Notes] = await Promise.all([
+      const requests = await Promise.allSettled([
         searchOne(V2, paramsV2, options),
         searchOne(V1, paramsV1, options),
       ])
+
+      exec.signal.throwIfAborted()
+      const unavailable = ['v2', 'v1'].filter((_, i) => requests[i].status === 'rejected')
+      if (unavailable.length === 2) throw new Error('OpenReview v2 and v1 are unavailable; retry later')
+      const [v2Notes, v1Notes] = requests.map(request => request.status === 'fulfilled' ? request.value : [])
 
       // Interleave the two API generations instead of exhausting one first:
       // v1 carries pre-2024 venue submissions (with outcome-bearing labels)
@@ -195,7 +200,7 @@ export function apply(ctx, config = {}) {
         results.push(row)
         if (results.length >= limit) break
       }
-      return { scope, query, count: results.length, results }
+      return { scope, query, count: results.length, results, unavailable }
     },
   })
 }

@@ -252,6 +252,8 @@ export function createRenderState() {
   return {
     cursor: -1,
     streamed: 0,
+    attemptId: undefined,
+    nextIndex: 0,
     reasoningOpen: false,
     toolCalls: new Map(),
     ownPromptRpcIds: new Set(),
@@ -318,38 +320,20 @@ export function reduceSessionEvent(state, event) {
         usage: { ...state.usage },
       }]
     }
-    case 'assistant/chunk': {
-      const chunk = data.chunk ?? {}
-      switch (chunk.type) {
-        case 'text-delta': {
-          if (typeof chunk.text !== 'string' || chunk.text === '') return []
-          state.reasoningOpen = false
-          state.streamed += chunk.text.length
-          return [{ kind: 'text', text: chunk.text }]
-        }
-        case 'reasoning-delta': {
-          if (state.reasoningOpen) return []
-          state.reasoningOpen = true
-          return [{ kind: 'thinking' }]
-        }
-        case 'block-end': {
-          if (chunk.block?.type === 'reasoning') state.reasoningOpen = false
-          return []
-        }
-        case 'usage': {
-          state.usage.input += chunk.usage?.inputTokens ?? 0
-          state.usage.output += chunk.usage?.outputTokens ?? 0
-          return []
-        }
-        default: return []
-      }
-    }
+    case 'assistant/chunk': return reduceChunk(state, data.chunk ?? {})
+    case 'assistant/attempt':
+      // Failed or interrupted attempts cannot suppress the next reply.
+      state.attemptId = undefined
+      state.streamed = 0
+      state.reasoningOpen = false
+      return [{ kind: 'message-end' }]
     case 'assistant/message': {
       const ops = []
-      if (state.streamed === 0) {
-        const text = contentText(data.message?.content)
-        if (text !== '') ops.push({ kind: 'text', text })
-      }
+      // On reconnect only the committed suffix may be missing. Reasoning
+      // and tool blocks are rendered separately, not part of this text.
+      const full = contentText(data.message?.content?.filter(block => block.type === 'text'))
+      if (full.length > state.streamed) ops.push({ kind: 'text', text: full.slice(state.streamed) })
+      state.attemptId = undefined
       state.streamed = 0
       state.reasoningOpen = false
       if (data.usage) {
@@ -364,9 +348,10 @@ export function reduceSessionEvent(state, event) {
       return [{ kind: 'tool-call', callId: data.callId, name: data.name ?? 'tool', args: typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? '') }]
     }
     case 'tool/result': {
-      const block = Array.isArray(data.message?.content)
-        ? data.message.content.find(entry => entry?.type === 'tool-result')
-        : undefined
+      // Current DSH emits tool-role messages; retain historical nested results.
+      const block = data.message?.role === 'tool'
+        ? data.message
+        : data.message?.content?.find(entry => entry?.type === 'tool-result')
       const callId = block?.toolCallId ?? data.message?.source?.callId
       const call = state.toolCalls.get(callId)
       if (callId !== undefined) state.toolCalls.delete(callId)
@@ -382,7 +367,7 @@ export function reduceSessionEvent(state, event) {
     case 'user/message': {
       const source = data.source ?? {}
       if (source.kind !== 'user') return []
-      if (source.rpcId !== undefined && state.ownPromptRpcIds.has(source.rpcId)) return []
+      if (source.rpcId !== undefined && state.ownPromptRpcIds.delete(source.rpcId)) return []
       const text = contentText(data.content)
       return text === '' ? [] : [{ kind: 'user', text }]
     }
@@ -391,4 +376,72 @@ export function reduceSessionEvent(state, event) {
     }
     default: return []
   }
+}
+
+function reduceChunk(state, chunk) {
+  switch (chunk.type) {
+    case 'text-delta': {
+      if (typeof chunk.text !== 'string' || chunk.text === '') return []
+      state.reasoningOpen = false
+      state.streamed += chunk.text.length
+      return [{ kind: 'text', text: chunk.text }]
+    }
+    case 'reasoning-delta': {
+      if (state.reasoningOpen) return []
+      state.reasoningOpen = true
+      return [{ kind: 'thinking' }]
+    }
+    case 'block-end': {
+      if (chunk.block?.type === 'reasoning') state.reasoningOpen = false
+      return []
+    }
+    case 'usage': {
+      state.usage.input += chunk.usage?.inputTokens ?? 0
+      state.usage.output += chunk.usage?.outputTokens ?? 0
+      return []
+    }
+    default: return []
+  }
+}
+
+/**
+ * A session/follow subscription mixes durable events and transient model
+ * frames. Only durable seq numbers can advance the history cursor. A lost
+ * chunk is filled in by the final assistant/message or a reconnect snapshot.
+ */
+export function reduceFollowItem(state, item) {
+  if (item.type === 'event') return reduceSessionEvent(state, item.event)
+  if (item.type === 'snapshot') {
+    const ops = item.records.flatMap(record => reduceSessionEvent(state, record.event))
+    const active = item.assistantStream?.activeAttempt
+    if (active) {
+      if (active.attemptId !== state.attemptId) state.streamed = 0
+      state.attemptId = active.attemptId
+      state.nextIndex = active.nextIndex
+      const prefix = active.stream.map(record => {
+        if (record.type === 'text-chunks') return record.texts.join('')
+        return record.chunk?.type === 'text-delta' ? record.chunk.text : ''
+      }).join('')
+      ops.push(...reduceChunk(state, { type: 'text-delta', text: prefix.slice(state.streamed) }))
+    }
+    return ops
+  }
+  if (item.type !== 'assistant-stream') return []
+  const frame = item.frame
+  if (frame.type === 'start') {
+    state.attemptId = frame.attemptId
+    state.nextIndex = 0
+    state.streamed = 0
+    state.reasoningOpen = false
+  } else if (frame.attemptId === state.attemptId && frame.type === 'chunk' && frame.index === state.nextIndex) {
+    state.nextIndex++
+    // DSH repeats token usage in the committed assistant/message. Count it once.
+    if (frame.chunk.type !== 'usage') return reduceChunk(state, frame.chunk)
+  } else if (frame.attemptId === state.attemptId && frame.type === 'end' && frame.outcome.kind === 'abandoned') {
+    state.streamed = 0
+    state.reasoningOpen = false
+    state.attemptId = undefined
+    return [{ kind: 'message-end' }]
+  }
+  return []
 }

@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
  * dsh-research TUI — an interactive terminal client for the research preset.
- * Talks to a dsh web server over its own /api dialect (found or started
- * automatically), streams the session live over WebSocket, and answers tool
+ * Starts dsh web or attaches with its full launch URL. Streams the session
+ * over one authenticated Typert WebSocket and answers tool
  * approvals and ask-user questions right in the terminal.
  *
- *   node client/research-tui.mjs                 start (or attach) and chat
- *   node client/research-tui.mjs --url URL       attach to a running server
+ *   node client/research-tui.mjs                 start and chat
+ *   node client/research-tui.mjs --url URL       full dsh launch URL (or DSH_RESEARCH_URL)
  *   node client/research-tui.mjs --port 3080     port when self-starting
  *   node client/research-tui.mjs --workspace DIR workspace (default: cwd)
  *   node client/research-tui.mjs --preset NAME   agent preset (default: research)
@@ -22,7 +22,7 @@
  * paste). Typing while the agent is running steers it (message lands
  * mid-turn). NO_COLOR / non-TTY output degrades to plain text.
  *
- * Zero dependencies; Node >= 22; macOS / Linux / Windows (ANSI-capable
+ * Zero dependencies; use the Node version required by dsh; macOS / Linux / Windows (ANSI-capable
  * terminal — Windows Terminal or VS Code terminal work).
  */
 
@@ -30,10 +30,12 @@ import { createInterface, cursorTo, clearLine } from 'node:readline'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeSync } from 'node:fs'
-import { ensureServer, rpc, respond, openEvents, createResearchSession } from './lib/harness.mjs'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { ensureServer } from './lib/harness.mjs'
+import { connect } from './lib/typert.mjs'
 import {
   detectCaps, createStyles, pickSymbols,
-  createRenderState, registerOwnPrompt, reduceSessionEvent,
+  createRenderState, registerOwnPrompt, reduceFollowItem,
   createMarkdownStream, displayWidth,
   briefLine, previewLines, formatDuration, formatTokens,
 } from './lib/tui-render.mjs'
@@ -47,7 +49,10 @@ import {
 const args = process.argv.slice(2)
 const flag = (name) => {
   const index = args.indexOf(`--${name}`)
-  return index !== -1 && args[index + 1] !== undefined ? args[index + 1] : undefined
+  if (index < 0) return undefined
+  const value = args[index + 1]
+  if (!value || value.startsWith('--')) throw new Error('Missing value for --' + name)
+  return value
 }
 if (args.includes('--help') || args.includes('-h')) {
   console.log((await import('node:fs')).readFileSync(new URL(import.meta.url), 'utf8').split('*/')[0].replace(/^\/\*\*|^ \* ?/gm, ''))
@@ -174,7 +179,7 @@ let sawOutputThisTurn = false
 let typingDuringRun = false
 let lastToolOutput = null // { name, ok, text } — served by /last (benchmark P0-4)
 const pendingTools = new Map() // callId → name (calls whose result has not arrived)
-const render = createRenderState()
+let render = createRenderState()
 
 function setRunning(value) {
   if (running === value) return
@@ -192,9 +197,24 @@ function setRunning(value) {
 
 let cardShownAt = 0 // debounce: keystrokes in flight must not answer a card
 
-async function ask(promptText) {
+async function ask(promptText, signal) {
+  if (signal.aborted || !rl) return ''
   return new Promise((resolveAnswer) => {
-    awaitingAnswer = resolveAnswer
+    const cancel = () => {
+      if (tty && rl.line) {
+        rl.write(null, { ctrl: true, name: 'e' })
+        rl.write(null, { ctrl: true, name: 'u' })
+      }
+      clearPromptLine()
+      awaitingAnswer = null
+      rl.setPrompt(PROMPT)
+      resolveAnswer('')
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+    awaitingAnswer = text => {
+      signal.removeEventListener('abort', cancel)
+      resolveAnswer(text)
+    }
     cardShownAt = Date.now()
     clearPromptLine()
     if (tty) {
@@ -315,114 +335,124 @@ function applyOp(op) {
   }
 }
 
-function onSessionEvent(event) {
-  for (const op of reduceSessionEvent(render, event)) applyOp(op)
-}
-
-/** Refetch history after a reconnect; the seq cursor drops replayed events. */
-async function backfill() {
-  try {
-    const value = await rpc(baseUrl, 'session.history', { sessionId })
-    for (const entry of value.events ?? []) onSessionEvent(entry.event)
-  } catch {
-    // The next live event or backfill attempt will catch us up.
-  }
-}
-
 // ── approvals & questions ────────────────────────────────────────────────────
 
-async function onApprovalRequested(payload, rpcId) {
-  const reason = payload.reason === undefined ? '' : ` — ${payload.reason}`
-  const answer = await ask(style.yellow(`[审批] 允许工具 ${style.bold(payload.toolName)}?${reason} (y=允许一次 / N=拒绝 / Esc=拒绝) ${sym.user} `))
-  const outcome = /^y(es)?$/i.test(answer.trim()) ? 'allowed-once' : 'rejected'
-  await respond(baseUrl, rpcId, { sessionId: payload.sessionId, approvalId: payload.approvalId, outcome })
-  line(style.dim(`→ ${outcome === 'allowed-once' ? '已允许' : '已拒绝'}`))
-}
+async function answerCard(event, payload, signal) {
+  if (event === 'approval/request') {
+    const reason = payload.displayReason?.zh ?? payload.reason ?? ''
+    const answer = await ask(style.yellow(`[审批] 允许工具 ${style.bold(payload.toolName)}? ${reason} (y=允许一次 / N=拒绝 / Esc=拒绝) ${sym.user} `), signal)
+    return /^y(es)?$/i.test(answer.trim()) ? 'allowed-once' : 'rejected'
+  }
 
-async function onQuestionRequested(payload, rpcId) {
   const answers = []
-  for (const question of payload.questions ?? []) {
-    line(style.yellow(`[提问] ${question.header === undefined ? '' : `${style.bold(question.header)}: `}${question.question}`))
-    const options = Array.isArray(question.options) ? question.options : []
+  for (const question of payload.questions) {
+    line(style.yellow(`[提问] ${question.header ? question.header + ': ' : ''}${question.question}`))
+    if (question.detail) line(question.detail)
+    const options = question.options ?? []
     options.forEach((option, index) => {
-      line(`  ${index + 1}. ${option.label}${option.description === undefined ? '' : style.dim(` — ${option.description}`)}`)
+      line(`  ${index + 1}. ${option.label}${option.description ? style.dim(' — ' + option.description) : ''}`)
     })
-    const hint = options.length > 0
-      ? (question.multi_select === true ? '选项号(逗号分隔)或直接回答' : '选项号或直接回答')
-      : '直接回答'
-    const raw = (await ask(style.yellow(`  (${hint}) ${sym.user} `))).trim()
-    const picks = raw.split(',').map(part => Number.parseInt(part.trim(), 10))
-      .filter(number => Number.isInteger(number) && number >= 1 && number <= options.length)
-    if (options.length > 0 && picks.length > 0) {
-      answers.push({ id: question.id, selected: picks.map(number => options[number - 1].label) })
-    } else {
-      answers.push({ id: question.id, selected: [], custom: raw })
+    const hint = options.length === 0 ? '直接回答'
+      : question.multiSelect ? '选项号(逗号分隔)或直接回答' : '选项号或直接回答'
+    while (true) {
+      const raw = (await ask(style.yellow(`  (${hint}) ${sym.user} `), signal)).trim()
+      if (signal.aborted) return { answers: [] }
+      if (raw === '') {
+        answers.push({ id: question.id, selected: question.intent?.kind === 'approval' ? [question.intent.reject] : [] })
+        break
+      }
+      const picks = raw.split(',').map(part => Number(part.trim()))
+      if (picks.every(n => Number.isInteger(n) && n >= 1 && n <= options.length)
+          && (question.multiSelect || picks.length === 1)) {
+        answers.push({ id: question.id, selected: [...new Set(picks.map(n => options[n - 1].label))] })
+      } else if (question.intent?.kind === 'approval') {
+        line(style.dim('请按选项号选择，Esc 跳过'))
+        continue
+      } else {
+        answers.push({ id: question.id, selected: [], custom: raw })
+      }
+      break
     }
   }
-  await respond(baseUrl, rpcId, { sessionId: payload.sessionId, answer: { answers } })
-  line(style.dim('→ 已回答'))
+  return { answers }
 }
 
 // ── boot ─────────────────────────────────────────────────────────────────────
 
 const portFlag = flag('port')
-const { url: baseUrl, child, stop } = await ensureServer({
+const { url: baseUrl, launchUrl, child, stop } = await ensureServer({
   url: flag('url'),
-  ...portFlag === undefined ? {} : { port: Number.parseInt(portFlag, 10) },
+  ...portFlag === undefined ? {} : { port: Number(portFlag) },
 })
+let connection
+let creating = false
+let reconnecting = false
+let closing = false
 
-async function newSession() {
-  const created = PRESET === 'research'
-    ? await createResearchSession(baseUrl, WORKSPACE)
-    : { ...await rpc(baseUrl, 'session.create', { cwd: WORKSPACE, agentPreset: PRESET }), fallback: false }
-  sessionId = created.sessionId
-  setRunning(false)
-  render.cursor = -1
-  render.toolCalls.clear()
-  if (created.fallback) {
-    line(style.yellow(`预设 "${PRESET}" 不可用,已回退到默认预设(运行 install.mjs 可安装科研模式)`))
-  }
-  line(style.dim(`session ${sessionId.slice(0, 20)}${sym.more} · preset ${created.agentPreset ?? 'default'} · ${WORKSPACE}`))
+const handlers = {
+  onSession(id) {
+    sessionId = id
+    setRunning(false)
+    render = createRenderState()
+    lastToolOutput = null
+  },
+  onFollow(item) {
+    for (const op of reduceFollowItem(render, item)) applyOp(op)
+  },
+  onQuestion: answerCard,
+  onAnswered(event, value) {
+    if (event === 'approval/request') line(style.dim(value === 'allowed-once' ? '→ 已允许一次' : '→ 已拒绝'))
+    else line(style.dim(value.answers.some(item => item.selected.length || item.custom) ? '→ 已回答' : '→ 已跳过'))
+  },
+  onAgentError(message) {
+    line(style.red('agent error: ' + message))
+    setRunning(false)
+  },
+  onDisconnect(error) {
+    if (rl && !closing && !reconnecting) void reconnect(error)
+  },
 }
 
-const disposers = []
-let muxWasOpen = false
-disposers.push(openEvents(baseUrl, 'mux', (payload, rpcId) => {
-  if (payload.sessionId !== undefined && payload.sessionId !== sessionId) return
-  switch (payload.type) {
-    case 'session/event':
-      onSessionEvent(payload.event)
-      break
-    case 'approval/requested':
-      void onApprovalRequested(payload, rpcId).catch(error => line(style.red(`approval failed: ${error.message}`)))
-      break
-    case 'question/requested':
-      void onQuestionRequested(payload, rpcId).catch(error => line(style.red(`answer failed: ${error.message}`)))
-      break
-    case 'stream/error':
-      line(style.yellow(`stream error: ${briefLine(payload.error?.message ?? '', 120)}`))
-      break
-    default:
-      break
+async function reconnect(error) {
+  reconnecting = true
+  line(style.yellow('连接中断，正在重新连接：' + error.message))
+  for (let attempt = 0; attempt < 5 && !closing; attempt++) {
+    await sleep(500 * 2 ** attempt)
+    if (closing) return
+    try {
+      connection = await connect(launchUrl, handlers)
+      await connection.follow(sessionId)
+      reconnecting = false
+      line(style.dim('已重新连接'))
+      return
+    } catch {
+      connection?.close()
+    }
   }
-}, {
-  onStatus: (status) => {
-    if (status !== 'open') return
-    if (muxWasOpen && sessionId !== '') void backfill()
-    muxWasOpen = true
-  },
-}))
-disposers.push(openEvents(baseUrl, 'host', (payload) => {
-  if (payload.type === 'host/agent-error' && payload.sessionId === sessionId) {
-    line(style.red(`agent error: ${payload.message}`))
-    setRunning(false)
-  }
-}))
+  line(style.red('无法重新连接，请使用 dsh web 打印的最新启动地址重试。'))
+  await shutdown(1)
+}
 
+async function newSession() {
+  if (creating || reconnecting || running) throw new Error('请等待当前会话就绪或先 /cancel')
+  creating = true
+  try {
+    const created = await connection.createSession(WORKSPACE, PRESET)
+    line(style.dim(`session ${created.sessionId.slice(0, 20)}${sym.more} · preset ${created.agentPreset} · ${WORKSPACE}`))
+  } finally { creating = false }
+}
+
+process.on('SIGTERM', () => { void shutdown(0) })
 setTitle('dsh-research')
 line(style.bold('dsh-research TUI') + style.dim(` · ${baseUrl}${child === null ? ' (attached)' : ' (started by tui)'}`))
 line(style.dim('/help 查看命令;Esc 中断当前回合;运行中输入即 steer'))
-await newSession()
+try {
+  connection = await connect(launchUrl, handlers)
+  await newSession()
+} catch (error) {
+  line(style.red(error.message))
+  await shutdown(1)
+}
 
 // ── input composing: multi-line drafts, paste safety, slash menu ────────────
 
@@ -499,7 +529,7 @@ process.stdin.prependListener('keypress', (str, key) => {
       return
     }
     if (running) {
-      void rpc(baseUrl, 'session.cancel', { sessionId })
+      void connection.cancel()
         .then(() => line(style.yellow(`${sym.stop} 已请求中断(已生成的内容保留)`)))
         .catch(() => line(style.dim('→ 中断请求失败')))
       return
@@ -569,20 +599,23 @@ rl.on('line', (input) => {
       } else if (text === '/new') {
         await newSession()
       } else if (text === '/cancel') {
-        await rpc(baseUrl, 'session.cancel', { sessionId })
+        await connection.cancel()
         line(style.dim('→ 已请求中断'))
       } else {
+        if (creating || reconnecting) throw new Error('会话尚未就绪，请稍后再发送')
         const mode = running ? 'steer' : 'queue'
         const promptRpcId = randomUUID()
         registerOwnPrompt(render, promptRpcId)
-        await rpc(baseUrl, 'session.prompt', {
-          sessionId,
-          mode,
-          content: [{ type: 'text', text }],
-          clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        }, { rpcId: promptRpcId })
-        if (mode === 'steer') line(style.dim('→ steering'))
+        // Set this before admission: a short turn may finish before its HTTP reply.
         setRunning(true)
+        try {
+          await connection.prompt(text, mode, promptRpcId)
+          if (mode === 'steer') line(style.dim('→ steering'))
+        } catch (error) {
+          render.ownPromptRpcIds.delete(promptRpcId)
+          if (mode === 'queue') setRunning(false)
+          throw error
+        }
       }
     } catch (error) {
       line(style.red(error instanceof Error ? error.message : String(error)))
@@ -609,7 +642,7 @@ rl.on('SIGINT', () => {
         return
       }
       try {
-        await rpc(baseUrl, 'session.cancel', { sessionId })
+        await connection.cancel()
         line(style.yellow(`${sym.stop} 已请求中断(再按一次 Ctrl+C 退出)`))
       } catch {
         line(style.dim('→ 中断请求失败(再按一次 Ctrl+C 退出)'))
@@ -633,15 +666,16 @@ rl.on('SIGINT', () => {
   })()
 })
 rl.on('close', () => { void shutdown(0) })
-process.on('SIGTERM', () => { void shutdown(0) })
 process.on('uncaughtException', (error) => {
   line(style.red(`内部错误:${error.message}`))
   void shutdown(1)
 })
 
 async function shutdown(code) {
+  if (closing) return
+  closing = true
   clearPromptLine()
-  for (const dispose of disposers) dispose()
+  connection?.close()
   if (child !== null) {
     line(style.dim('stopping the dsh web server this TUI started …'))
     await stop()

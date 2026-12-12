@@ -14,6 +14,7 @@
 import { textBlock, truncate, requireArgs, mapLimit } from './lib/util.js'
 import {
   searchArxiv, getArxivByIds, searchOpenAlex, getOpenAlexByDoi,
+  bareArxiv, looksLikeArxiv, bareDoi, looksLikeDoi,
   searchSemanticScholar, bibtexFromArxivRecord, bibtexFromDoi,
   resolveOpenAlexWork, getOpenAlexCiting, getOpenAlexBatch, stripArxivVersion,
 } from './lib/sources.js'
@@ -60,27 +61,6 @@ function renderRecord(value, index, abstractChars) {
   if (value.url !== '') lines.push(`    ${value.url}`)
   if (value.abstract !== undefined) lines.push(`    ${truncate(value.abstract, abstractChars)}`)
   return lines.join('\n')
-}
-
-/** Whether an id string looks like a DOI. */
-function looksLikeDoi(id) {
-  return /^10\.\d{4,9}\//.test(id.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, ''))
-}
-
-/** Bare DOI from a possibly-URL-form id. */
-function bareDoi(id) {
-  return id.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-}
-
-/** Whether an id string looks like an arXiv id (new or old style). */
-function looksLikeArxiv(id) {
-  const bare = id.replace(/^arxiv:/i, '').replace(/^https?:\/\/arxiv\.org\/(?:abs|pdf)\//i, '')
-  return /^\d{4}\.\d{4,5}(v\d+)?$/.test(bare) || /^[a-z-]+(\.[A-Z]{2})?\/\d{7}(v\d+)?$/.test(bare)
-}
-
-/** Bare arXiv id from arXiv:/URL forms. */
-function bareArxiv(id) {
-  return id.replace(/^arxiv:/i, '').replace(/^https?:\/\/arxiv\.org\/(?:abs|pdf)\//i, '').replace(/\.pdf$/i, '')
 }
 
 const RESULT_ITEM_SCHEMA = {

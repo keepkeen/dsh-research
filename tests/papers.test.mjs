@@ -1,8 +1,13 @@
-import { test } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { fakeCtx, callTool } from './fake-ctx.mjs'
 import * as papers from '../plugins/papers.js'
 import { extractCitationIds } from '../plugins/lib/sources.js'
+import { atom, entry, literatureFetch } from './fixtures.mjs'
+
+beforeEach(t => {
+  if (process.env.DSH_RESEARCH_LIVE !== '1') t.mock.method(globalThis, 'fetch', literatureFetch)
+})
 
 function boot() {
   const world = fakeCtx()
@@ -35,7 +40,7 @@ test('paper_search rejects bad input', async () => {
   await assert.rejects(callTool(tools, 'paper_search', { query: 'x', source: 'scholar' }), /unknown source/)
 })
 
-test('paper_search on arXiv returns real results', async () => {
+test('paper_search on arXiv returns parsed results', async () => {
   const { tools } = boot()
   const { value, text } = await callTool(tools, 'paper_search', {
     query: 'attention is all you need transformer',
@@ -51,7 +56,7 @@ test('paper_search on arXiv returns real results', async () => {
   assert.match(text, /result/)
 })
 
-test('paper_search on OpenAlex returns real results with citations', async () => {
+test('paper_search on OpenAlex returns parsed results with citations', async () => {
   const { tools } = boot()
   const { value } = await callTool(tools, 'paper_search', {
     query: 'attention is all you need',
@@ -110,4 +115,12 @@ test('paper_bibtex builds arXiv entries and resolves DOIs', async () => {
   // DOI resolution depends on registrar availability; when it works it must be BibTeX.
   if (doiEntry.ok) assert.match(doiEntry.bibtex, /^@/)
   assert.match(text, /resolved/)
+})
+
+test('paper_get does not attach a wrong arXiv revision or unrelated DOI to a requested id', async t => {
+  t.mock.method(globalThis, 'fetch', async url => url.includes('arxiv.org')
+    ? atom([entry('1706.03762v5')]) : Response.json({ doi: '10.9999/unrelated' }))
+  const { tools } = boot()
+  await assert.rejects(callTool(tools, 'paper_get', { id: 'https://arxiv.org/pdf/1706.03762v99.pdf' }), /revision/)
+  await assert.rejects(callTool(tools, 'paper_get', { id: 'doi:10.1234/other' }), /requested DOI/)
 })

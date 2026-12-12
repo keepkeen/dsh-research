@@ -14,18 +14,18 @@ Produce surveys where every claim is traceable to a real, verified paper. Work i
 2. **Search wide, from several angles.** Run `paper_search` with 2-4 different query formulations, mixing sources:
    - `arxiv` for CS/ML/physics preprints; add `sort: "date"` for the recent-work pass;
    - `openalex` for cross-disciplinary coverage, venues, and citation counts.
-   Deduplicate by arXiv id / DOI. Keep a candidate table in `.research/notes/candidates.md`: title, year, ids, citations, one-line relevance.
+   Deduplicate by arXiv id / DOI. Run `verify_citations` on the candidate IDs before saving them. Keep a candidate table in `.research/notes/candidates.md`: title, year, ids, citations, one-line relevance.
 
 3. **Select and read.** Pick the papers that actually answer the question (seminal + recent + contrarian, not just the top-cited). For each: `paper_get` for full metadata, then `pdf_extract` on its PDF and read the saved text (grep it for the specific claims you need). Write one note file per paper at `.research/notes/<arxiv-id-or-doi-slug>.md`:
    - claim(s) the paper supports, each with the section/table it comes from;
    - method in two sentences; datasets/benchmarks; stated limitations;
    - exact ids (arXiv id / DOI) for citation.
 
-4. **Verify before writing.** Run `verify_citations` over every id you intend to cite (the write gate rejects unchecked ids in documents anyway). Drop or fix anything MISSING — never leave a fabricated or misremembered id in a draft.
+4. **Verify before writing.** Run `verify_citations` for the exact IDs and revisions you intend to cite in this agent. The tool checks identifier existence only; compare the returned title and read the supporting section/table. A source miss does not prove fabrication, but it blocks citation: correct or remove it. Retry transient failures. Only the explicit draft policy can permit unavailable checks with a warning; never use those IDs as evidence or present that draft as ready to submit.
 
 5. **Synthesize.** Write the survey with a citation on every non-obvious claim (`arXiv:XXXX.XXXXX` or DOI inline, or `\cite{key}` in LaTeX). Group by approach or question, not by paper. State disagreements between papers explicitly. Close with open problems.
 
-6. **References.** Generate the bibliography with `paper_bibtex` over the final id list and save it next to the document (e.g. `references.bib`).
+6. **References.** Generate the bibliography with `paper_bibtex` over the final id list, verify the actual generated BibTeX with `verify_citations` (including identifiers added by the publisher), then save it next to the document (e.g. `references.bib`).
 
 ## Rules
 

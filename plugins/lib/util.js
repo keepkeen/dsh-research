@@ -43,7 +43,9 @@ export async function httpText(url, options = {}) {
   }
   const text = await response.text()
   if (!response.ok) {
-    throw new Error(`request to ${url} returned HTTP ${response.status}: ${truncate(text.replace(/\s+/g, ' '), 200)}`)
+    const error = new Error(`request to ${url} returned HTTP ${response.status}: ${truncate(text.replace(/\s+/g, ' '), 200)}`)
+    error.status = response.status
+    throw error
   }
   return {
     status: response.status,

@@ -153,7 +153,7 @@ async function fetchConferenceYaml(id, options) {
       fileCache.set(id, hit)
       return hit
     } catch (error) {
-      if (error instanceof Error && /HTTP 404/.test(error.message)) continue
+      if (error?.status === 404) continue
       throw error
     }
   }

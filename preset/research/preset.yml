@@ -1,3 +1,3 @@
 name: 科研模式
-description: 面向科研全流程的 Agent:文献检索与 BibTeX(arXiv/OpenAlex/S2)、PDF 精读、实验追踪台账、引用防幻觉核验、跨会话检索、持久终端数据分析、研究记忆,外加标准模式全部能力。
+description: 面向科研全流程的 Agent:文献检索与 BibTeX(arXiv/OpenAlex/S2)、PDF 精读、实验追踪台账、引用防幻觉核验、跨会话检索、持久终端数据分析、可选研究记忆。
 order: 5

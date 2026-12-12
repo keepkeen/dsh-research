@@ -28,6 +28,7 @@
       name: {{DSH_RESEARCH_ROOT}}/plugins/citation-guard.js
       config:
         enforce: true
+        mode: {{CITATION_MODE}}
 
     - id: research-latex
       name: {{DSH_RESEARCH_ROOT}}/plugins/latex.js
@@ -44,6 +45,7 @@
     # Research memory (knowledge graph over MCP), shared with the web
     # preset's store so both surfaces remember the same things.
     - id: research-memory
+      disabled: {{MEMORY_DISABLED}}
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         serverName: memory
@@ -51,7 +53,7 @@
         command: npx
         args: ['-y', '@modelcontextprotocol/server-memory@2026.7.4']
         env:
-          MEMORY_FILE_PATH: !!js (process.env.DSH_HOME ?? `${process.env.HOME}/.dsh`) + '/storages/research-memory.jsonl'
+          MEMORY_FILE_PATH: !!js dshHomePath('storages', 'research-memory.jsonl')
 
 # Literature work needs page/PDF retrieval, not only search snippets.
 - id: tool-web
@@ -64,3 +66,9 @@
   config:
     customSkillDirs:
       - {{DSH_RESEARCH_ROOT}}/skills
+
+# The 0.2.2 RC base profile disables apply_patch; use the same guarded
+# document mutation surface as the Web research preset and 0.3 alpha.
+- id: tool-fs
+  config:
+    applyPatch: true

@@ -7,24 +7,19 @@
  *   node install.mjs --no-ppt   skip the optional PPT engine (open-kimi-ppt-skill)
  *   node install.mjs --profile <name>   target another dsh profile (default: web)
  *
- * What it does:
- *   1. verifies the dsh CLI and git are available
- *   2. clones the optional PPT engine into vendor/ and links/copies its skill
- *   3. renders the research preset template (absolute paths for THIS checkout)
- *      into $DSH_HOME/.agent-presets/research/
- *   4. installs two opt-in dsh tool packages into the profile via `dsh plugin`
- *   5. installs the profile patch layer (schedule, time context, session search)
+ *   node install.mjs --draft            allow warned, unverifiable draft citations
+ *   node install.mjs --with-memory      opt into the npx memory MCP service
  *
- * Idempotent: reruns overwrite only what this project owns.
+ * Renders native DSH profile patches. Never deletes legacy directory presets.
  */
 
 import { spawnSync } from 'node:child_process'
 import {
-  existsSync, mkdirSync, readFileSync, writeFileSync, cpSync, symlinkSync,
-  rmSync, lstatSync,
+  existsSync, mkdirSync, cpSync, symlinkSync, lstatSync, readFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join } from 'node:path'
+import { installProfiles } from './profiles.mjs'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
@@ -35,7 +30,9 @@ const args = process.argv.slice(2)
 const CHECK = args.includes('--check')
 const NO_PPT = args.includes('--no-ppt')
 const profileFlag = args.indexOf('--profile')
-const PROFILE = profileFlag !== -1 && args[profileFlag + 1] !== undefined ? args[profileFlag + 1] : 'web'
+const PROFILE = profileFlag === -1 ? 'web' : args[profileFlag + 1]
+const MODE = args.includes('--draft') ? 'draft' : 'strict'
+const MEMORY = args.includes('--with-memory')
 
 const PPT_REPO = 'https://github.com/WangEn/open-kimi-ppt-skill.git'
 const VENDOR_PPT = join(ROOT, 'vendor', 'open-kimi-ppt-skill')
@@ -47,11 +44,6 @@ const AGENTS_SKILLS = process.env.DSH_AGENTS_HOME !== undefined
   ? join(process.env.DSH_AGENTS_HOME, 'skills')
   : join(homedir(), '.agents', 'skills')
 const SKILL_LINK = join(AGENTS_SKILLS, 'open-kimi-ppt')
-const TOOL_PACKAGES = [
-  '@deepseek-ai/dsh-tool-terminal@0.0.1-rc.5',
-  '@deepseek-ai/dsh-tool-session-query@0.0.1-rc.1',
-]
-
 const ok = (message) => console.log(`  \u2713 ${message}`)
 const todo = (message) => console.log(`  \u2192 ${message}`)
 const warn = (message) => console.log(`  ! ${message}`)
@@ -71,9 +63,8 @@ function run(command, commandArgs, options = {}) {
   return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
 
-/** Absolute checkout path in the form the preset YAML embeds (forward slashes everywhere). */
-function yamlPath(path) {
-  return resolve(path).split(sep).join('/')
+if (!PROFILE || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(PROFILE) || PROFILE.toLowerCase() === 'research') {
+  fail('--profile expects a web profile name distinct from the research CLI profile')
 }
 
 console.log(`\ndsh-research installer${CHECK ? ' (check mode — nothing will change)' : ''}`)
@@ -83,10 +74,15 @@ console.log(`  profile:  ${PROFILE}\n`)
 
 // ── 1. prerequisites ─────────────────────────────────────────────────────────
 
-if (run('dsh', ['--version']).status !== 0) {
+const cli = run('dsh', ['--version'])
+if (cli.status !== 0) {
   fail('the `dsh` CLI is not on PATH. Install DeepSeek Harness first: npm install -g @deepseek-ai/dsh')
 }
-ok('dsh CLI found')
+const version = cli.stdout.trim().replace(/^dsh\s+v?/, '')
+if (!['0.2.2-rc.5', '0.3.0-alpha.1'].includes(version)) {
+  warn('untested DSH version ' + version + '; tested: 0.2.2-rc.5, 0.3.0-alpha.1')
+}
+ok('dsh ' + version + '; citation mode: ' + MODE + '; memory MCP: ' + (MEMORY ? 'enabled' : 'disabled'))
 const hasGit = run('git', ['--version']).status === 0
 if (!hasGit && !NO_PPT) warn('git not found — the optional PPT engine will be skipped (install git to enable it)')
 
@@ -133,88 +129,37 @@ if (!NO_PPT && existsSync(vendoredSkill)) {
   }
 }
 
-// ── 3. the research agent preset ─────────────────────────────────────────────
-
-const presetSource = join(ROOT, 'preset', 'research')
-const presetTarget = join(DSH_HOME, '.agent-presets', 'research')
-const composition = readFileSync(join(presetSource, 'agent.cordis.yml'), 'utf8')
-  .replaceAll('{{DSH_RESEARCH_ROOT}}', yamlPath(ROOT))
-// {{model}}/{{cwd}} are dsh prompt variables and must survive; only OUR placeholder may not.
-if (composition.includes('{{DSH_RESEARCH_ROOT}}')) fail('template rendering left unresolved placeholders — file a bug')
-if (CHECK) {
-  todo(`would install preset -> ${presetTarget}`)
-} else {
-  mkdirSync(presetTarget, { recursive: true })
-  writeFileSync(join(presetTarget, 'agent.cordis.yml'), composition)
-  cpSync(join(presetSource, 'preset.yml'), join(presetTarget, 'preset.yml'))
-  ok(`preset installed -> ${presetTarget}`)
-}
-
-// ── 4. opt-in dsh tool packages ──────────────────────────────────────────────
-
-const profileModules = join(DSH_HOME, 'profiles', PROFILE, 'node_modules', '@deepseek-ai')
-const missingPackages = TOOL_PACKAGES.filter((spec) => {
-  const name = spec.slice(spec.indexOf('/') + 1, spec.lastIndexOf('@'))
-  return !existsSync(join(profileModules, name))
+// DSH ships the optional terminal/session packages transitively. Do not
+// install 0.0.1-era profile overrides on top of a newer CLI.
+const overrides = ['dsh-tool-terminal', 'dsh-tool-session-query'].filter(tool => {
+  const manifest = join(DSH_HOME, 'profiles', PROFILE, 'node_modules', '@deepseek-ai', tool, 'package.json')
+  return existsSync(manifest) && JSON.parse(readFileSync(manifest, 'utf8')).version !== version
 })
-if (missingPackages.length === 0) {
-  ok('profile tool packages already installed')
-} else if (CHECK) {
-  todo(`would run: dsh plugin --profile ${PROFILE} add ${missingPackages.join(' ')}`)
-} else {
-  console.log('  installing profile tool packages (needs network)…')
-  const add = run('dsh', ['plugin', '--profile', PROFILE, 'add', ...missingPackages], { stdio: ['ignore', 'inherit', 'inherit'] })
-  if (add.status !== 0) fail(`dsh plugin add failed — run manually: dsh plugin --profile ${PROFILE} add ${missingPackages.join(' ')}`)
-  ok('profile tool packages installed')
+if (overrides.length) {
+  warn('Version-mismatched old profile overrides. Update before starting: dsh plugin --profile '
+    + PROFILE + ' add ' + overrides.map(tool => '@deepseek-ai/' + tool + '@' + version).join(' '))
+  process.exitCode = 2
 }
-
-// ── 5. profile patch layer ───────────────────────────────────────────────────
-
-const patchSource = join(ROOT, 'patches', 'web.cordis.patch.yml')
-const patchTarget = join(DSH_HOME, 'profiles', PROFILE, 'cordis.patch.yml')
-const patchOwned = (() => {
-  if (!existsSync(patchTarget)) return true
-  const current = readFileSync(patchTarget, 'utf8')
-  if (current.includes('dsh-research')) return true
-  const meaningful = current.split('\n').map(line => line.trim()).filter(line => line !== '' && !line.startsWith('#'))
-  return meaningful.length === 1 && meaningful[0] === '[]'
-})()
-if (!patchOwned) {
-  warn(`SKIPPED ${patchTarget}: it carries your own edits. Merge ${patchSource} into it manually.`)
-} else if (CHECK) {
-  todo(`would install profile patch -> ${patchTarget}`)
-} else {
-  mkdirSync(dirname(patchTarget), { recursive: true })
-  cpSync(patchSource, patchTarget)
-  ok(`profile patch installed -> ${patchTarget}`)
+if (existsSync(join(DSH_HOME, '.agent-presets', 'research'))) {
+  warn('Legacy .agent-presets/research was preserved but is no longer loaded; merge any customizations manually.')
 }
-
-// ── 6. the `research` CLI profile (one-shot terminal runs) ──────────────────
-
-const cliProfileDir = join(DSH_HOME, 'profiles', 'research')
-const cliPatchTarget = join(cliProfileDir, 'cordis.patch.yml')
-const cliPatch = readFileSync(join(ROOT, 'patches', 'research-cli.cordis.patch.yml'), 'utf8')
-  .replaceAll('{{DSH_RESEARCH_ROOT}}', yamlPath(ROOT))
-const cliOwned = !existsSync(cliPatchTarget) || readFileSync(cliPatchTarget, 'utf8').includes('dsh-research')
-if (!cliOwned) {
-  warn(`SKIPPED ${cliProfileDir}: a foreign 'research' profile already exists there.`)
-} else if (CHECK) {
-  todo(`would install CLI profile -> ${cliProfileDir} (usage: dsh --profile research "<task>")`)
-} else {
-  mkdirSync(cliProfileDir, { recursive: true })
-  writeFileSync(join(cliProfileDir, 'package.json'), `${JSON.stringify({
-    name: 'dsh-profile-research',
-    private: true,
-    dependencies: {},
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'] } },
-  }, null, 2)}\n`)
-  writeFileSync(join(cliProfileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
-  writeFileSync(join(cliProfileDir, 'cordis.yml'), '# dsh profile root — composed from bundle patches; edit cordis.patch.yml.\n[]\n')
-  writeFileSync(cliPatchTarget, cliPatch)
-  ok(`CLI profile installed -> ${cliProfileDir}`)
+const profiles = installProfiles({
+  root: ROOT, home: DSH_HOME, profile: PROFILE, check: CHECK, mode: MODE, memory: MEMORY,
+})
+for (const item of profiles) {
+  if (item.status === 'skipped') {
+    warn('SKIPPED ' + item.target + ': existing profile or manual edits. '
+      + (CHECK ? 'Re-run without --check for a proposed patch.'
+        : item.proposal ? 'Review and merge manually: ' + item.proposal : 'Existing proposal also edited; left both unchanged.'))
+  } else if (CHECK) {
+    todo('would install ' + item.target)
+  } else {
+    ok('installed ' + item.target)
+  }
 }
-
-console.log(`\nDone. Three ways to use it:
-  \u2022 Web UI:   restart \`dsh web\`, pick \u300c\u79d1\u7814\u6a21\u5f0f\u300d for new sessions
-  \u2022 Terminal: dsh --profile research "\u5e2e\u6211\u67e5\u4e00\u4e0b XX \u65b9\u5411\u7684\u6700\u65b0\u8bba\u6587"
-  \u2022 TUI/App:  node ${join(ROOT, 'client', 'research-tui.mjs')}  (or research-app.mjs)\n`)
+if (profiles.some(item => item.status === 'skipped')) {
+  warn('Manual merge required. No skipped profile was activated by this installer.')
+  process.exitCode = 2
+} else if (!CHECK && !overrides.length) {
+  console.log('\nRestart dsh --profile ' + PROFILE + ' and select 科研模式, or run dsh --profile research "<task>".')
+}

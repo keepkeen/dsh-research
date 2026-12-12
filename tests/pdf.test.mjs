@@ -73,7 +73,14 @@ test('missing file and bad args fail loudly', async () => {
   }
 })
 
-test('downloads and extracts an arXiv paper by abs URL', async () => {
+test('downloads and extracts an arXiv paper by abs URL', async t => {
+  const live = process.env.DSH_RESEARCH_LIVE === '1'
+  if (!live) {
+    t.mock.method(globalThis, 'fetch', async url => {
+      assert.equal(url, 'https://arxiv.org/pdf/1706.03762')
+      return new Response(minimalPdf('Attention fixture PDF'), { headers: { 'content-type': 'application/pdf' } })
+    })
+  }
   const dir = mkdtempSync(join(tmpdir(), 'dsh-research-pdf-'))
   try {
     const { tools } = boot()
@@ -82,7 +89,7 @@ test('downloads and extracts an arXiv paper by abs URL', async () => {
       max_inline_chars: 1500,
     }, { agent: fakeAgent(dir) })
     assert.equal(value.pdf_path, join(dir, '.research', 'pdf', '1706.03762.pdf'))
-    assert.ok(value.chars > 10_000, `expected a real paper, got ${value.chars} chars`)
+    if (live) assert.ok(value.chars > 10_000, `expected a real paper, got ${value.chars} chars`)
     assert.match(value.inline.toLowerCase(), /attention/)
     assert.equal(value.inline.length <= 1500, true)
   } finally {
